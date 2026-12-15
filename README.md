@@ -1,5 +1,7 @@
 # PhoneBridge
 
+Mac 端安卓手机文件管理工具：基于局域网 FTP，支持浏览、上传、下载、重命名与删除，仿访达单窗口。
+
 一个 macOS 原生 FTP 客户端，用于通过 Wi-Fi 管理安卓手机上的文件。仿访达单窗口布局，不依赖 FileZilla。
 
 > 应用名仍为 PhoneFiles（Bundle ID `com.workbuddy.phonefiles`），仓库名 PhoneBridge 取「连接 Mac 与手机的桥梁」之意。
