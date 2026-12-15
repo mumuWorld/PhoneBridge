@@ -1,0 +1,497 @@
+import Foundation
+import SwiftUI
+import UniformTypeIdentifiers
+import AppKit
+
+enum SidebarSelection: Hashable {
+    case connections
+    case bookmark(UUID)
+    case history(UUID)
+}
+
+@MainActor
+final class FTPViewModel: ObservableObject {
+
+    @Published var items: [FTPItem] = []
+    @Published var currentPath: String = "/"
+    @Published var hostLabel: String = "未连接"
+    @Published var isConnected: Bool = false
+    @Published var isBusy: Bool = false
+    @Published var statusMessage: String = "准备就绪"
+    @Published var errorMessage: String?
+    @Published var showConnectionSheet: Bool = false
+    @Published var sidebarSelection: SidebarSelection = .connections
+    @Published var connectedBookmarkID: UUID?   // 当前连接对应的书签，用于判断"点击已连接标签=刷新"
+    @Published var connectedHistoryID: UUID?    // 当前连接对应的历史记录
+    @Published var selectedItemID: FTPItem.ID?
+    @Published var bookmarks: [SavedConnection] = []
+    @Published var connectionHistory: [SavedConnection] = []
+    @Published var transfers: [Transfer] = []
+    @Published var downloadFolder: URL
+
+    private let client = FTPClient()
+    private var history: [String] = []   // 目录导航后退栈（与连接历史无关）
+    private let bookmarksKey = "PhoneFiles.Bookmarks"
+    private let connectionHistoryKey = "PhoneFiles.ConnectionHistory"
+    private let downloadFolderKey = "PhoneFiles.DownloadFolder"
+    private let maxHistoryCount = 12
+
+    var selectedItem: FTPItem? {
+        items.first { $0.id == selectedItemID }
+    }
+
+    var canGoBack: Bool { !history.isEmpty }
+
+    init() {
+        if let data = UserDefaults.standard.data(forKey: bookmarksKey),
+           let decoded = try? JSONDecoder().decode([SavedConnection].self, from: data) {
+            bookmarks = decoded
+        }
+        if let data = UserDefaults.standard.data(forKey: connectionHistoryKey),
+           let decoded = try? JSONDecoder().decode([SavedConnection].self, from: data) {
+            connectionHistory = decoded
+        }
+        if let path = UserDefaults.standard.string(forKey: downloadFolderKey),
+           FileManager.default.fileExists(atPath: path) {
+            downloadFolder = URL(fileURLWithPath: path)
+        } else {
+            downloadFolder = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+        }
+    }
+
+    // MARK: - Connection
+
+    func connect(address: String, username: String, password: String, port: Int, save: Bool, bookmarkName: String?) async {
+        guard let parsed = parseAddress(address, fallbackPort: port) else {
+            errorMessage = FTPError.invalidAddress.localizedDescription
+            return
+        }
+
+        isBusy = true
+        defer { isBusy = false }
+        connectedBookmarkID = nil   // 直连不对应任何书签，连接项点击刷新由 isConnected 判断
+        connectedHistoryID = nil
+        do {
+            try await client.connect(host: parsed.host, port: parsed.port, username: username, password: password)
+            isConnected = true
+            hostLabel = parsed.host
+            currentPath = await client.currentPath()
+            history.removeAll()
+            statusMessage = "已连接到 \(parsed.host):\(parsed.port)"
+            connectedHistoryID = recordConnection(
+                name: "\(parsed.host):\(parsed.port)",
+                address: address,
+                username: username,
+                password: password,
+                port: parsed.port
+            )
+            if save {
+                let name = bookmarkName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                    ? bookmarkName! : "\(parsed.host):\(parsed.port)"
+                let bookmark = SavedConnection(
+                    name: name,
+                    address: address,
+                    username: username,
+                    password: password,
+                    port: parsed.port
+                )
+                if !bookmarks.contains(bookmark) {
+                    bookmarks.append(bookmark)
+                    persistBookmarks()
+                }
+            }
+            await refresh()
+        } catch {
+            errorMessage = error.localizedDescription
+            statusMessage = "连接失败"
+        }
+    }
+
+    func connectBookmark(_ id: UUID) async {
+        guard let bookmark = bookmarks.first(where: { $0.id == id }) else { return }
+        await connect(
+            address: bookmark.address,
+            username: bookmark.username,
+            password: bookmark.password,
+            port: bookmark.port,
+            save: false,
+            bookmarkName: nil
+        )
+        if isConnected { connectedBookmarkID = id }
+    }
+
+    func connectHistory(_ id: UUID) async {
+        guard let entry = connectionHistory.first(where: { $0.id == id }) else { return }
+        await connect(
+            address: entry.address,
+            username: entry.username,
+            password: entry.password,
+            port: entry.port,
+            save: false,
+            bookmarkName: nil
+        )
+        if isConnected {
+            connectedBookmarkID = bookmarks.first(where: { $0.address == entry.address })?.id
+        }
+    }
+
+    /// 点击侧边栏标签：已连接的标签再次点击=刷新当前目录；未连接=建立连接。
+    func activateSidebar(_ selection: SidebarSelection) async {
+        switch selection {
+        case .connections:
+            if isConnected {
+                await refresh()
+            } else {
+                showConnectionSheet = true
+            }
+        case .bookmark(let id):
+            if isConnected && connectedBookmarkID == id {
+                await refresh()
+            } else {
+                sidebarSelection = .bookmark(id)
+                await connectBookmark(id)
+            }
+        case .history(let id):
+            if isConnected && connectedHistoryID == id {
+                await refresh()
+            } else {
+                sidebarSelection = .history(id)
+                await connectHistory(id)
+            }
+        }
+    }
+
+    func disconnect() async {
+        await client.disconnect()
+        isConnected = false
+        connectedBookmarkID = nil
+        connectedHistoryID = nil
+        items = []
+        currentPath = "/"
+        hostLabel = "未连接"
+        statusMessage = "已断开连接"
+        selectedItemID = nil
+        history.removeAll()
+    }
+
+    func removeBookmark(_ id: UUID) {
+        bookmarks.removeAll { $0.id == id }
+        persistBookmarks()
+    }
+
+    func removeHistory(_ id: UUID) {
+        connectionHistory.removeAll { $0.id == id }
+        if connectedHistoryID == id { connectedHistoryID = nil }
+        if sidebarSelection == .history(id) { sidebarSelection = .connections }
+        persistConnectionHistory()
+    }
+
+    func clearHistory() {
+        connectionHistory.removeAll()
+        connectedHistoryID = nil
+        if case .history = sidebarSelection { sidebarSelection = .connections }
+        persistConnectionHistory()
+    }
+
+    // MARK: - Navigation
+
+    func refresh() async {
+        guard isConnected else { return }
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            items = try await client.list().filter { $0.name != "." && $0.name != ".." }
+            currentPath = await client.currentPath()
+            statusMessage = "\(items.count) 个项目"
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func enter(_ item: FTPItem) async {
+        guard item.isDirectory else {
+            await download(item)
+            return
+        }
+        history.append(currentPath)
+        do {
+            try await client.changeDirectory(item.path)
+            currentPath = await client.currentPath()
+            selectedItemID = nil
+            await refresh()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func goUp() async {
+        guard isConnected else { return }
+        history.append(currentPath)
+        do {
+            try await client.goUp()
+            currentPath = await client.currentPath()
+            selectedItemID = nil
+            await refresh()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func goBack() async {
+        guard let previous = history.popLast() else { return }
+        do {
+            try await client.changeDirectory(previous)
+            currentPath = await client.currentPath()
+            selectedItemID = nil
+            await refresh()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - File operations
+
+    func download(_ item: FTPItem) async {
+        guard isConnected, !item.isDirectory else { return }
+        let destination = downloadFolder.appendingPathComponent(item.name)
+        let transfer = Transfer(id: UUID(), name: item.name, direction: "下载", received: 0, total: nil, state: .running)
+        transfers.append(transfer)
+        statusMessage = "正在下载 \(item.name)"
+
+        let handler: @Sendable (Int64, Int64?) -> Void = { [weak self] received, total in
+            Task { @MainActor in self?.updateTransfer(id: transfer.id, received: received, total: total) }
+        }
+
+        do {
+            try await client.download(remotePath: item.path, localURL: destination, progress: handler)
+            finishTransfer(id: transfer.id, state: .done)
+            statusMessage = "已下载到 \(destination.path)"
+        } catch {
+            updateTransfer(id: transfer.id, received: 0, total: nil, state: error is FTPError && isCancelled(error) ? .cancelled : .failed)
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// 下载到指定本地路径，供「拖出到访达」使用；不占用传输进度条。
+    func download(_ item: FTPItem, to destination: URL) async throws {
+        guard isConnected, !item.isDirectory else { throw FTPError.notConnected }
+        try await client.download(remotePath: item.path, localURL: destination, progress: { _, _ in })
+    }
+
+    /// FTP 只有一条控制连接，拖出多个文件时用链条串行执行，避免命令交错报 busy。
+    private var dragDownloadChain: Task<Void, Never>?
+
+    func downloadForDrag(_ item: FTPItem, to destination: URL, completion: @escaping (Error?) -> Void) {
+        let previous = dragDownloadChain
+        let task = Task { @MainActor in
+            await previous?.value
+            do {
+                try await self.download(item, to: destination)
+                completion(nil)
+            } catch {
+                completion(error)
+            }
+        }
+        dragDownloadChain = task
+    }
+
+    func uploadFiles(_ urls: [URL]) async {
+        guard isConnected else { return }
+
+        // 展开拖入项：文件夹递归收集为「待建目录 + 待传文件」
+        var files: [(url: URL, remote: String)] = []
+        var directories: [String] = []
+        for url in urls {
+            var isDir: ObjCBool = false
+            FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+            if isDir.boolValue {
+                let base = remotePath(for: url.lastPathComponent)
+                directories.append(base)
+                collectUploadFiles(in: url, remoteDir: base, files: &files, directories: &directories)
+            } else {
+                files.append((url, remotePath(for: url.lastPathComponent)))
+            }
+        }
+
+        // 先建目录（浅层优先），再传文件
+        directories.sort { $0.count < $1.count }
+        for dir in directories { _ = try? await client.makeDirectory(dir) }
+
+        for file in files {
+            let url = file.url
+            let didStart = url.startAccessingSecurityScopedResource()
+            defer { if didStart { url.stopAccessingSecurityScopedResource() } }
+
+            let transfer = Transfer(id: UUID(), name: url.lastPathComponent, direction: "上传", received: 0, total: nil, state: .running)
+            transfers.append(transfer)
+            statusMessage = "正在上传 \(url.lastPathComponent)"
+
+            let handler: @Sendable (Int64, Int64?) -> Void = { [weak self] received, total in
+                Task { @MainActor in self?.updateTransfer(id: transfer.id, received: received, total: total) }
+            }
+
+            do {
+                try await client.upload(localURL: url, remotePath: file.remote, progress: handler)
+                finishTransfer(id: transfer.id, state: .done)
+                statusMessage = "已上传 \(url.lastPathComponent)"
+            } catch {
+                updateTransfer(id: transfer.id, received: 0, total: nil, state: .failed)
+                errorMessage = error.localizedDescription
+            }
+        }
+        await refresh()
+    }
+
+    private func collectUploadFiles(in directory: URL, remoteDir: String,
+                                    files: inout [(url: URL, remote: String)],
+                                    directories: inout [String]) {
+        let fm = FileManager.default
+        guard let children = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        for child in children {
+            let isDir = (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            let remote = remoteDir + "/" + child.lastPathComponent
+            if isDir {
+                directories.append(remote)
+                collectUploadFiles(in: child, remoteDir: remote, files: &files, directories: &directories)
+            } else {
+                files.append((child, remote))
+            }
+        }
+    }
+
+    func rename(_ item: FTPItem, to newName: String) async {
+        guard isConnected else { return }
+        do {
+            try await client.rename(from: item, to: newName)
+            statusMessage = "已重命名为 \(newName)"
+            await refresh()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func delete(_ item: FTPItem) async {
+        guard isConnected else { return }
+        do {
+            try await client.delete(item)
+            statusMessage = "已删除 \(item.name)"
+            selectedItemID = nil
+            await refresh()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func newFolder(named name: String) async {
+        guard isConnected else { return }
+        do {
+            try await client.makeDirectory(name)
+            statusMessage = "已新建文件夹 \(name)"
+            await refresh()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func cancelTransfer(id: UUID) {
+        guard let transfer = transfers.first(where: { $0.id == id }), transfer.state == .running else { return }
+        awaitTransferCancel()
+        updateTransfer(id: id, received: transfer.received, total: transfer.total, state: .cancelled)
+    }
+
+    private func awaitTransferCancel() {
+        Task { await client.cancelTransfer() }
+    }
+
+    func chooseDownloadFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "选择"
+        if panel.runModal() == .OK, let url = panel.url {
+            downloadFolder = url
+            UserDefaults.standard.set(url.path, forKey: downloadFolderKey)
+        }
+    }
+
+    func clearFinishedTransfers() {
+        transfers.removeAll { $0.state != .running }
+    }
+
+    // MARK: - Helpers
+
+    private func updateTransfer(id: UUID, received: Int64, total: Int64?, state: Transfer.State? = nil) {
+        guard let index = transfers.firstIndex(where: { $0.id == id }) else { return }
+        // 进度回调经异步 Task 派发，可能晚于完成/取消到达；此时忽略，避免把 100% 改回 99%。
+        if state == nil, transfers[index].state != .running { return }
+        transfers[index].received = received
+        if let total { transfers[index].total = total }
+        if let state { transfers[index].state = state }
+    }
+
+    /// 完成时用数组里的最新进度（局部 transfer 快照的 total 恒为 nil，不能用来更新），
+    /// 并把 received 拉满到 total，确保进度条到 100% 而不是停在 99%。
+    private func finishTransfer(id: UUID, state: Transfer.State) {
+        guard let index = transfers.firstIndex(where: { $0.id == id }) else { return }
+        if let total = transfers[index].total, total > 0 {
+            transfers[index].received = total
+        }
+        transfers[index].state = state
+    }
+
+    private func remotePath(for name: String) -> String {
+        currentPath == "/" ? "/\(name)" : "\(currentPath)/\(name)"
+    }
+
+    private func isCancelled(_ error: Error) -> Bool {
+        if let ftpError = error as? FTPError, case .cancelled = ftpError { return true }
+        return false
+    }
+
+    private func parseAddress(_ raw: String, fallbackPort: Int) -> (host: String, port: Int)? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty { return nil }
+        if !text.contains("://") { text = "ftp://" + text }
+        guard let url = URL(string: text), let host = url.host else { return nil }
+        return (host, url.port ?? fallbackPort)
+    }
+
+    private func persistBookmarks() {
+        guard let data = try? JSONEncoder().encode(bookmarks) else { return }
+        UserDefaults.standard.set(data, forKey: bookmarksKey)
+    }
+
+    private func persistConnectionHistory() {
+        guard let data = try? JSONEncoder().encode(connectionHistory) else { return }
+        UserDefaults.standard.set(data, forKey: connectionHistoryKey)
+    }
+
+    /// 连接成功后记录历史：按 host:port 去重，命中则复用原 UUID（避免重连后 id 变化导致刷新判断失效），
+    /// 并更新凭据、移到最前；最多保留 maxHistoryCount 条。
+    @discardableResult
+    private func recordConnection(name: String, address: String, username: String, password: String, port: Int) -> UUID {
+        let id: UUID
+        if let index = connectionHistory.firstIndex(where: { $0.name == name }) {
+            id = connectionHistory[index].id
+            connectionHistory.remove(at: index)
+        } else {
+            id = UUID()
+        }
+        connectionHistory.insert(
+            SavedConnection(id: id, name: name, address: address,
+                            username: username, password: password, port: port),
+            at: 0
+        )
+        if connectionHistory.count > maxHistoryCount {
+            connectionHistory = Array(connectionHistory.prefix(maxHistoryCount))
+        }
+        persistConnectionHistory()
+        return id
+    }
+
+}

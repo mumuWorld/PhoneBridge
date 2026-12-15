@@ -1,0 +1,19 @@
+# Swift 构建产物
+.build/
+
+# SwiftPM 配置（本地生成）
+.swiftpm/
+
+# 编译好的 App（用 Scripts/build_app.sh 重新生成）
+PhoneFiles.app/
+
+# macOS 系统文件
+.DS_Store
+*.swp
+*~
+
+# Xcode / 编辑器
+xcuserdata/
+*.xcuserstate
+.idea/
+.vscode/
