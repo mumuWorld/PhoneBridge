@@ -9,6 +9,13 @@ enum SidebarSelection: Hashable {
     case history(UUID)
 }
 
+/// 上传遇到重名文件时的处理方式
+enum UploadConflictDecision: Sendable {
+    case replace      // 替换远端同名文件
+    case keepBoth     // 保留两者，自动重命名为「文件名 (1).扩展名」
+    case skip         // 跳过本次上传
+}
+
 @MainActor
 final class FTPViewModel: ObservableObject {
 
@@ -37,6 +44,8 @@ final class FTPViewModel: ObservableObject {
     private let downloadFolderKey = "PhoneFiles.DownloadFolder"
     private let maxHistoryCount = 12
     private var lastDeleteProgressUpdate = Date.distantPast
+    /// 重名冲突决策回调；正常运行时为 nil（弹出系统对话框），自动化测试可注入固定决策
+    var uploadConflictResolver: ((String) async -> (UploadConflictDecision, Bool))?
 
     var selectedItems: [FTPItem] {
         items.filter { selectedItemIDs.contains($0.id) }
@@ -449,10 +458,22 @@ final class FTPViewModel: ObservableObject {
             }
         }
 
+        // 预取各目标目录的现有文件名用于检测重名；读取失败则不缓存，后续回退到 SIZE 逐个探测
+        var dirCache: [String: Set<String>] = [:]
+        var uploadedNames: [String: Set<String>] = [:]
+        let targetDirs = Set(files.map { ($0.remote as NSString).deletingLastPathComponent })
+        for dir in targetDirs {
+            if let names = await client.remoteNames(inDirectory: dir) {
+                dirCache[dir] = names
+            }
+        }
+
         var completedBytes: Int64 = 0
         var succeeded = 0
+        var skipped = 0
         var failed: [(name: String, error: Error)] = []
         var wasCancelled = false
+        var batchPolicy: UploadConflictDecision?
 
         for (index, file) in files.enumerated() {
             // 用户点了取消：状态已被 cancelTransfer 改为 .cancelled，不再继续后续文件
@@ -464,6 +485,41 @@ final class FTPViewModel: ObservableObject {
             let url = file.url
             let didStart = url.startAccessingSecurityScopedResource()
             defer { if didStart { url.stopAccessingSecurityScopedResource() } }
+
+            // 重名检测与处理
+            let originalName = (file.remote as NSString).lastPathComponent
+            let dir = (file.remote as NSString).deletingLastPathComponent
+            var targetRemote = file.remote
+            if await remotePathExists(file.remote, dirCache: dirCache, uploadedNames: uploadedNames) {
+                statusMessage = "「\(originalName)」已存在，等待选择处理方式…"
+                let decision: UploadConflictDecision
+                if let policy = batchPolicy {
+                    decision = policy
+                } else {
+                    let answer: (UploadConflictDecision, Bool)
+                    if let resolver = uploadConflictResolver {
+                        answer = await resolver(originalName)
+                    } else {
+                        answer = await askUploadConflict(fileName: originalName)
+                    }
+                    decision = answer.0
+                    if answer.1 { batchPolicy = decision }
+                }
+                switch decision {
+                case .replace:
+                    AppLog.info("vm", "重名文件 \(targetRemote)：替换")
+                case .keepBoth:
+                    targetRemote = await uniqueRemotePath(for: file.remote, dirCache: dirCache, uploadedNames: uploadedNames)
+                    AppLog.info("vm", "重名文件 \(file.remote)：保留两者，改名为 \(targetRemote)")
+                case .skip:
+                    AppLog.info("vm", "重名文件 \(targetRemote)：跳过")
+                    skipped += 1
+                    completedBytes += file.size
+                    updateTransfer(id: batch.id, received: completedBytes, total: grandTotal)
+                    continue
+                }
+            }
+            uploadedNames[dir, default: []].insert((targetRemote as NSString).lastPathComponent)
 
             if files.count > 1 {
                 statusMessage = "正在上传（\(index + 1)/\(files.count)）\(url.lastPathComponent)"
@@ -478,7 +534,7 @@ final class FTPViewModel: ObservableObject {
             }
 
             do {
-                try await client.upload(localURL: url, remotePath: file.remote, progress: handler)
+                try await client.upload(localURL: url, remotePath: targetRemote, progress: handler)
                 succeeded += 1
                 completedBytes += file.size
                 updateTransfer(id: batch.id, received: completedBytes, total: grandTotal)
@@ -491,7 +547,7 @@ final class FTPViewModel: ObservableObject {
                     }
                     break
                 }
-                AppLog.error("vm", "上传失败 \(url.path) -> \(file.remote): \(error.localizedDescription)")
+                AppLog.error("vm", "上传失败 \(url.path) -> \(targetRemote): \(error.localizedDescription)")
                 failed.append((url.lastPathComponent, error))
             }
         }
@@ -502,14 +558,21 @@ final class FTPViewModel: ObservableObject {
             finalMessage = "已取消上传"
         } else if failed.isEmpty {
             finishTransfer(id: batch.id, state: .done)
-            finalMessage = files.count == 1 ? "已上传 \(files[0].url.lastPathComponent)" : "已上传 \(files.count) 个项目"
-        } else if succeeded == 0 {
+            if skipped == 0 {
+                finalMessage = files.count == 1 ? "已上传 \(files[0].url.lastPathComponent)" : "已上传 \(files.count) 个项目"
+            } else if succeeded == 0 {
+                finalMessage = files.count == 1 ? "已跳过 \(files[0].url.lastPathComponent)" : "已跳过 \(skipped) 个项目"
+            } else {
+                finalMessage = "已上传 \(succeeded) 个项目，跳过 \(skipped) 个"
+            }
+        } else if succeeded == 0 && skipped == 0 {
             updateTransfer(id: batch.id, received: completedBytes, total: grandTotal, state: .failed)
             finalMessage = files.count == 1 ? "上传失败" : "上传失败（\(failed.count) 项）"
             errorMessage = failed.map { "\($0.name)（\($0.error.localizedDescription)）" }.joined(separator: "\n")
         } else {
             updateTransfer(id: batch.id, received: completedBytes, total: grandTotal, state: .failed)
-            finalMessage = "已上传 \(succeeded) 个，\(failed.count) 个失败"
+            let skippedPart = skipped > 0 ? "，跳过 \(skipped) 个" : ""
+            finalMessage = "已上传 \(succeeded) 个\(skippedPart)，\(failed.count) 个失败"
             let detail = failed.map { "\($0.name)（\($0.error.localizedDescription)）" }.joined(separator: "\n")
             errorMessage = "以下 \(failed.count) 项上传失败：\n\(detail)"
         }
@@ -517,6 +580,71 @@ final class FTPViewModel: ObservableObject {
         await performRefresh()
         // performRefresh 会把状态栏改成「N 个项目」，上传结果要放在其后写入才不会被覆盖
         statusMessage = finalMessage
+    }
+
+    /// 判断远端文件是否已存在：优先查预先拉取的目录列表，未缓存时回退到 SIZE 探测
+    private func remotePathExists(_ remote: String, dirCache: [String: Set<String>], uploadedNames: [String: Set<String>]) async -> Bool {
+        let ns = remote as NSString
+        let dir = ns.deletingLastPathComponent
+        let name = ns.lastPathComponent
+        if uploadedNames[dir]?.contains(name) == true { return true }
+        if let names = dirCache[dir] { return names.contains(name) }
+        return await client.remoteFileExists(remote) == true
+    }
+
+    /// 生成「保留两者」的不重名远端路径：name.ext -> name (1).ext，依次递增直到不冲突
+    private func uniqueRemotePath(for remote: String, dirCache: [String: Set<String>], uploadedNames: [String: Set<String>]) async -> String {
+        let ns = remote as NSString
+        let dir = ns.deletingLastPathComponent
+        let fileName = ns.lastPathComponent
+        let ext = (fileName as NSString).pathExtension
+        let base = ext.isEmpty ? fileName : (fileName as NSString).deletingPathExtension
+        var index = 1
+        while true {
+            let candidate = ext.isEmpty ? "\(base) (\(index))" : "\(base) (\(index)).\(ext)"
+            let full = dir == "/" ? "/\(candidate)" : "\(dir)/\(candidate)"
+            let taken: Bool
+            if uploadedNames[dir]?.contains(candidate) == true {
+                taken = true
+            } else if let names = dirCache[dir] {
+                taken = names.contains(candidate)
+            } else {
+                taken = await client.remoteFileExists(full) == true
+            }
+            if !taken { return full }
+            index += 1
+        }
+    }
+
+    /// 重名冲突对话框：替换 / 保留两者 / 跳过，并可勾选「本次其余冲突同样处理」
+    private func askUploadConflict(fileName: String) async -> (UploadConflictDecision, Bool) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "「\(fileName)」已存在"
+        alert.informativeText = "当前目录已有同名文件，请选择处理方式。"
+        alert.addButton(withTitle: "替换")
+        alert.addButton(withTitle: "保留两者")
+        alert.addButton(withTitle: "跳过")
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.title = "本次其余冲突同样处理"
+
+        let response: NSApplication.ModalResponse
+        if let window = NSApp.keyWindow ?? NSApp.windows.first(where: { $0.isVisible }) {
+            response = await withCheckedContinuation { (continuation: CheckedContinuation<NSApplication.ModalResponse, Never>) in
+                alert.beginSheetModal(for: window) { continuation.resume(returning: $0) }
+            }
+        } else {
+            response = alert.runModal()
+        }
+        let applyToRest = alert.suppressionButton?.state == .on
+        switch response {
+        case .alertFirstButtonReturn:
+            return (.replace, applyToRest)
+        case .alertSecondButtonReturn:
+            return (.keepBoth, applyToRest)
+        default:
+            return (.skip, applyToRest)
+        }
     }
 
     private func fileSize(of url: URL) -> Int64 {

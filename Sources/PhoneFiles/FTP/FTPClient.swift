@@ -142,6 +142,34 @@ actor FTPClient {
         return result
     }
 
+    /// 列出指定目录下的全部名称（用于上传前检测重名），完成后切回原目录。
+    /// 目录不存在或不可读时返回 nil，调用方回退到按文件名逐个探测。
+    func remoteNames(inDirectory path: String) async -> Set<String>? {
+        guard (try? ensureConnected()) != nil else { return nil }
+        let original = currentDirectoryPath
+        do {
+            let items = try await list(path: path)
+            if original != path {
+                try? await changeDirectoryQuick(original)
+            }
+            return Set(items.filter { $0.name != "." && $0.name != ".." }.map(\.name))
+        } catch {
+            if original != path {
+                try? await changeDirectoryQuick(original)
+            }
+            return nil
+        }
+    }
+
+    /// 探测远端路径是否存在：true 存在、false 不存在（550）、nil 服务器不支持无法判断
+    func remoteFileExists(_ path: String) async -> Bool? {
+        guard (try? ensureConnected()) != nil else { return nil }
+        guard let response = try? await sendCommand("SIZE \(path)") else { return nil }
+        if response.code == 213 { return true }
+        if response.code == 550 { return false }
+        return nil
+    }
+
     func changeDirectory(_ path: String) async throws {
         try ensureConnected()
         let response = try await sendCommand("CWD \(path)")
