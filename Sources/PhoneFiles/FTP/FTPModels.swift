@@ -70,6 +70,15 @@ struct Transfer: Identifiable, Sendable {
     }
 }
 
+/// 删除进度提示：文件夹递归删除时已处理项数未知总数，因此只展示已处理计数；
+/// processed == 0 表示服务器正在执行（例如 SwiFTP 的 RMD 递归删除）或尚未开始回调。
+struct DeleteProgress: Equatable, Sendable {
+    let name: String
+    var processed: Int
+    let batchIndex: Int
+    let batchTotal: Int
+}
+
 enum FTPError: LocalizedError {
     case notConnected
     case disconnected

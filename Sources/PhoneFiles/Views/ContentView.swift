@@ -176,6 +176,10 @@ private struct DetailView: View {
                 isRenaming: $isRenaming
             )
 
+            if let progress = viewModel.deleteProgress {
+                DeleteProgressBar(progress: progress)
+            }
+
             if let transfer = activeTransfer {
                 TransferBar(transfer: transfer)
             }
@@ -383,7 +387,13 @@ private struct FileTable: NSViewRepresentable {
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let tableView = scrollView.documentView as? NSTableView else { return }
         context.coordinator.parent = self
-        tableView.reloadData()
+        // 只有文件列表本身变化时才 reloadData。
+        // 状态栏文字 / 传输进度等刷新也会走到这里，若无条件 reloadData，
+        // 删除大文件夹或上传时的每次进度刷新都会整表重建，界面会明显卡顿。
+        if context.coordinator.lastItems != items {
+            context.coordinator.lastItems = items
+            tableView.reloadData()
+        }
         let desired = IndexSet(items.indices.filter { selection.contains(items[$0].id) })
         if tableView.selectedRowIndexes != desired {
             context.coordinator.isSyncingSelection = true
@@ -396,6 +406,7 @@ private struct FileTable: NSViewRepresentable {
         var parent: FileTable
         weak var tableView: NSTableView?
         var isSyncingSelection = false
+        var lastItems: [FTPItem]?
 
         init(_ parent: FileTable) { self.parent = parent }
 
@@ -652,6 +663,38 @@ private struct FileTable: NSViewRepresentable {
                 parent.onDelete(items)
             }
         }
+    }
+}
+
+private struct DeleteProgressBar: View {
+    let progress: DeleteProgress
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+            Text(title)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer()
+            Text(detail)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.regularMaterial)
+    }
+
+    private var title: String {
+        if progress.batchTotal > 1 {
+            return "正在删除（\(progress.batchIndex)/\(progress.batchTotal)）\(progress.name)"
+        }
+        return "正在删除 \(progress.name)"
+    }
+
+    private var detail: String {
+        progress.processed > 0 ? "已处理 \(progress.processed) 项" : "请稍候…"
     }
 }
 

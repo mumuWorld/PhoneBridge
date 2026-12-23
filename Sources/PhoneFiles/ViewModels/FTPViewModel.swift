@@ -27,6 +27,7 @@ final class FTPViewModel: ObservableObject {
     @Published var bookmarks: [SavedConnection] = []
     @Published var connectionHistory: [SavedConnection] = []
     @Published var transfers: [Transfer] = []
+    @Published var deleteProgress: DeleteProgress?
     @Published var downloadFolder: URL
 
     private let client = FTPClient()
@@ -35,6 +36,7 @@ final class FTPViewModel: ObservableObject {
     private let connectionHistoryKey = "PhoneFiles.ConnectionHistory"
     private let downloadFolderKey = "PhoneFiles.DownloadFolder"
     private let maxHistoryCount = 12
+    private var lastDeleteProgressUpdate = Date.distantPast
 
     var selectedItems: [FTPItem] {
         items.filter { selectedItemIDs.contains($0.id) }
@@ -569,8 +571,10 @@ final class FTPViewModel: ObservableObject {
         let total = items.count
         var succeeded = 0
         var failed: [(item: FTPItem, error: Error)] = []
+        lastDeleteProgressUpdate = .distantPast
 
         for (index, item) in items.enumerated() {
+            deleteProgress = DeleteProgress(name: item.name, processed: 0, batchIndex: index + 1, batchTotal: total)
             if total > 1 {
                 statusMessage = "正在删除（\(index + 1)/\(total)）：\(item.name)"
             } else {
@@ -578,10 +582,13 @@ final class FTPViewModel: ObservableObject {
             }
             do {
                 let handler: @Sendable (Int) -> Void = { [weak self] count in
-                    guard item.isDirectory else { return }
                     Task { @MainActor [weak self] in
-                        guard let self, count % 5 == 0 else { return }
-                        self.statusMessage = "正在删除文件夹 \(item.name)…（已处理 \(count) 项）"
+                        guard let self, self.deleteProgress != nil else { return }
+                        // 递归删除会产生大量进度回调，节流到约 10 次/秒，避免高频刷新拖慢界面
+                        let now = Date()
+                        if count > 1, now.timeIntervalSince(self.lastDeleteProgressUpdate) < 0.1 { return }
+                        self.lastDeleteProgressUpdate = now
+                        self.deleteProgress?.processed = count
                     }
                 }
                 try await client.delete(item, onProgress: handler)
@@ -591,6 +598,7 @@ final class FTPViewModel: ObservableObject {
                 failed.append((item, error))
             }
         }
+        deleteProgress = nil
 
         selectedItemIDs.subtract(items.map(\.id))
         var finalMessage: String
