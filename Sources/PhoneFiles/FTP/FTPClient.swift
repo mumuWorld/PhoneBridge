@@ -278,6 +278,8 @@ actor FTPClient {
         AppLog.info("transfer", "下载开始 \(remotePath) -> \(localURL.path)，大小 \(total.map { "\($0)" } ?? "未知")")
 
         var received: Int64 = 0
+        var lastReport = Date.distantPast
+        progress(0, total)
         try await sendDataCommand("RETR \(remotePath)") { dataConnection in
             while true {
                 if self.cancelled { throw FTPError.cancelled }
@@ -285,7 +287,11 @@ actor FTPClient {
                 if !chunk.data.isEmpty {
                     try handle.write(contentsOf: chunk.data)
                     received += Int64(chunk.data.count)
-                    progress(received, total)
+                    // 限制进度回调频率（约 12 次/秒）：每个数据块都回调会让主线程被刷新任务淹没
+                    if Date().timeIntervalSince(lastReport) >= 0.08 {
+                        lastReport = Date()
+                        progress(received, total)
+                    }
                 }
                 if chunk.isComplete { break }
             }
@@ -306,13 +312,20 @@ actor FTPClient {
         AppLog.info("transfer", "上传开始 \(localURL.path) -> \(remotePath)，大小 \(total.map { "\($0)" } ?? "未知")")
 
         var sent: Int64 = 0
+        var lastReport = Date.distantPast
+        progress(0, total)
         try await sendDataCommand("STOR \(remotePath)") { dataConnection in
             while true {
                 if self.cancelled { throw FTPError.cancelled }
                 guard let chunk = try handle.read(upToCount: 64 * 1024), !chunk.isEmpty else { break }
                 try await self.sendAll(chunk, on: dataConnection)
                 sent += Int64(chunk.count)
-                progress(sent, total)
+                // 限制进度回调频率（约 12 次/秒）：大文件按 64KB 逐块回调会产生数百次/秒的
+                // 主线程刷新任务，导致上传时界面卡顿
+                if Date().timeIntervalSince(lastReport) >= 0.08 {
+                    lastReport = Date()
+                    progress(sent, total)
+                }
             }
         }
         progress(sent, total)
