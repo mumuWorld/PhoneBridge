@@ -64,8 +64,9 @@ struct Transfer: Identifiable, Sendable {
     }
 
     var progress: Double {
+        if state == .done { return 1 }
         guard let total, total > 0 else { return 0 }
-        return min(1, Double(received) / Double(total))
+        return min(1, max(0, Double(received) / Double(total)))
     }
 }
 

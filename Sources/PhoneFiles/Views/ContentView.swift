@@ -671,13 +671,19 @@ private struct TransferBar: View {
                     }
                     .buttonStyle(.borderless)
                     .font(.caption)
-                } else if transfer.state == .done {
+                } else {
                     Button("清除") { viewModel.clearFinishedTransfers() }
                         .buttonStyle(.borderless)
                         .font(.caption)
                 }
             }
-            ProgressView(value: transfer.progress)
+            HStack(spacing: 8) {
+                ProgressView(value: transfer.progress)
+                Text("\(Int((transfer.progress * 100).rounded()))%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 38, alignment: .trailing)
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)

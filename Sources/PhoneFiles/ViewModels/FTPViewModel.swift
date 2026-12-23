@@ -402,7 +402,7 @@ final class FTPViewModel: ObservableObject {
         AppLog.info("vm", "拖入上传 \(urls.count) 项到 \(currentPath)")
 
         // 展开拖入项：文件夹递归收集为「待建目录 + 待传文件」
-        var files: [(url: URL, remote: String)] = []
+        var files: [(url: URL, remote: String, size: Int64)] = []
         var directories: [String] = []
         for url in urls {
             var isDir: ObjCBool = false
@@ -412,11 +412,30 @@ final class FTPViewModel: ObservableObject {
                 directories.append(base)
                 collectUploadFiles(in: url, remoteDir: base, files: &files, directories: &directories)
             } else {
-                files.append((url, remotePath(for: url.lastPathComponent)))
+                files.append((url, remotePath(for: url.lastPathComponent), fileSize(of: url)))
             }
         }
 
         AppLog.debug("vm", "上传展开：待建目录 \(directories.count) 个，待传文件 \(files.count) 个")
+
+        guard !files.isEmpty else {
+            AppLog.info("vm", "没有可上传的文件（空文件夹或空选择）")
+            await performRefresh()
+            statusMessage = directories.isEmpty ? "没有可上传的文件" : "已创建空文件夹"
+            return
+        }
+
+        // 整批上传共用一个进度条：按总字节数汇总，避免逐个文件重置导致进度看起来不准确
+        let batchName: String
+        if urls.count == 1 {
+            batchName = urls[0].lastPathComponent
+        } else {
+            batchName = "\(urls.count) 个项目"
+        }
+        let grandTotal: Int64 = files.reduce(0) { $0 + $1.size }
+        let batch = Transfer(id: UUID(), name: batchName, direction: "上传", received: 0, total: grandTotal, state: .running)
+        transfers.append(batch)
+        statusMessage = "正在上传 \(batchName)"
 
         // 先建目录（浅层优先），再传文件
         directories.sort { $0.count < $1.count }
@@ -428,34 +447,83 @@ final class FTPViewModel: ObservableObject {
             }
         }
 
-        for file in files {
+        var completedBytes: Int64 = 0
+        var succeeded = 0
+        var failed: [(name: String, error: Error)] = []
+        var wasCancelled = false
+
+        for (index, file) in files.enumerated() {
+            // 用户点了取消：状态已被 cancelTransfer 改为 .cancelled，不再继续后续文件
+            if transfers.first(where: { $0.id == batch.id })?.state != .running {
+                wasCancelled = true
+                break
+            }
+
             let url = file.url
             let didStart = url.startAccessingSecurityScopedResource()
             defer { if didStart { url.stopAccessingSecurityScopedResource() } }
 
-            let transfer = Transfer(id: UUID(), name: url.lastPathComponent, direction: "上传", received: 0, total: nil, state: .running)
-            transfers.append(transfer)
-            statusMessage = "正在上传 \(url.lastPathComponent)"
+            if files.count > 1 {
+                statusMessage = "正在上传（\(index + 1)/\(files.count)）\(url.lastPathComponent)"
+            } else {
+                statusMessage = "正在上传 \(url.lastPathComponent)"
+            }
 
-            let handler: @Sendable (Int64, Int64?) -> Void = { [weak self] received, total in
-                Task { @MainActor in self?.updateTransfer(id: transfer.id, received: received, total: total) }
+            let base = completedBytes
+            let handler: @Sendable (Int64, Int64?) -> Void = { [weak self] received, _ in
+                let overall = base + received
+                Task { @MainActor in self?.updateTransfer(id: batch.id, received: overall, total: grandTotal) }
             }
 
             do {
                 try await client.upload(localURL: url, remotePath: file.remote, progress: handler)
-                finishTransfer(id: transfer.id, state: .done)
-                statusMessage = "已上传 \(url.lastPathComponent)"
+                succeeded += 1
+                completedBytes += file.size
+                updateTransfer(id: batch.id, received: completedBytes, total: grandTotal)
             } catch {
+                if isCancelled(error) {
+                    AppLog.info("vm", "上传已取消 \(url.path)")
+                    wasCancelled = true
+                    if transfers.first(where: { $0.id == batch.id })?.state == .running {
+                        updateTransfer(id: batch.id, received: completedBytes, total: grandTotal, state: .cancelled)
+                    }
+                    break
+                }
                 AppLog.error("vm", "上传失败 \(url.path) -> \(file.remote): \(error.localizedDescription)")
-                updateTransfer(id: transfer.id, received: 0, total: nil, state: .failed)
-                errorMessage = error.localizedDescription
+                failed.append((url.lastPathComponent, error))
             }
         }
+
+        let finalMessage: String
+        if wasCancelled {
+            updateTransfer(id: batch.id, received: completedBytes, total: grandTotal, state: .cancelled)
+            finalMessage = "已取消上传"
+        } else if failed.isEmpty {
+            finishTransfer(id: batch.id, state: .done)
+            finalMessage = files.count == 1 ? "已上传 \(files[0].url.lastPathComponent)" : "已上传 \(files.count) 个项目"
+        } else if succeeded == 0 {
+            updateTransfer(id: batch.id, received: completedBytes, total: grandTotal, state: .failed)
+            finalMessage = files.count == 1 ? "上传失败" : "上传失败（\(failed.count) 项）"
+            errorMessage = failed.map { "\($0.name)（\($0.error.localizedDescription)）" }.joined(separator: "\n")
+        } else {
+            updateTransfer(id: batch.id, received: completedBytes, total: grandTotal, state: .failed)
+            finalMessage = "已上传 \(succeeded) 个，\(failed.count) 个失败"
+            let detail = failed.map { "\($0.name)（\($0.error.localizedDescription)）" }.joined(separator: "\n")
+            errorMessage = "以下 \(failed.count) 项上传失败：\n\(detail)"
+        }
+
         await performRefresh()
+        // performRefresh 会把状态栏改成「N 个项目」，上传结果要放在其后写入才不会被覆盖
+        statusMessage = finalMessage
+    }
+
+    private func fileSize(of url: URL) -> Int64 {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return (attributes?[.size] as? NSNumber)?.int64Value ?? 0
     }
 
     private func collectUploadFiles(in directory: URL, remoteDir: String,
-                                    files: inout [(url: URL, remote: String)],
+                                    files: inout [(url: URL, remote: String, size: Int64)],
                                     directories: inout [String]) {
         let fm = FileManager.default
         guard let children = try? fm.contentsOfDirectory(
@@ -470,7 +538,7 @@ final class FTPViewModel: ObservableObject {
                 directories.append(remote)
                 collectUploadFiles(in: child, remoteDir: remote, files: &files, directories: &directories)
             } else {
-                files.append((child, remote))
+                files.append((child, remote, fileSize(of: child)))
             }
         }
     }
@@ -599,8 +667,9 @@ final class FTPViewModel: ObservableObject {
         guard let index = transfers.firstIndex(where: { $0.id == id }) else { return }
         // 进度回调经异步 Task 派发，可能晚于完成/取消到达；此时忽略，避免把 100% 改回 99%。
         if state == nil, transfers[index].state != .running { return }
-        transfers[index].received = received
-        if let total { transfers[index].total = total }
+        // 进度只增不减：迟到的旧回调不会让进度条倒退
+        transfers[index].received = max(transfers[index].received, received)
+        if let total, total > 0 { transfers[index].total = total }
         if let state { transfers[index].state = state }
     }
 
