@@ -37,6 +37,8 @@ actor FTPClient {
         var lines: [String] = []
         var expectedCode: Int?
         var timeoutTask: Task<Void, Never>?
+        /// 等待当前命令响应时应忽略的游离响应码（如重复/迟到的 PASV 227）
+        var skipCodes: Set<Int> = []
 
         init(continuation: CheckedContinuation<FTPResponse, Error>) {
             self.continuation = continuation
@@ -335,13 +337,24 @@ actor FTPClient {
     private func handleLine(_ line: String) {
         AppLog.debug("ftp", "<<< \(AppLog.short(line))")
         guard let pending = pendingResponse else {
-            // 无等待者：把提前到达的单行最终响应暂存，供后续 readResponse 消费。
+            // 无等待者：只暂存"可能是传输结束"的单行最终响应（226/250 或 4xx/5xx 错误），
+            // 供后续 readResponse 消费。游离的 227/229 等（重复或迟到的 PASV 回复）
+            // 绝不能进缓冲，否则会被后续传输当成最终响应，报「意外响应 227」。
             guard let code = Int(line.prefix(3)), isFinal(line, code: code) else { return }
+            guard code == 226 || code == 250 || (400..<600).contains(code) else {
+                AppLog.warn("ftp", "忽略无主响应 \(code): \(AppLog.short(line))")
+                return
+            }
             bufferedResponses.append(FTPResponse(code: code, text: line))
             return
         }
         if pending.lines.isEmpty {
             guard let code = Int(line.prefix(3)) else { return }
+            // 跳过与当前命令无关的游离响应（例如重复/迟到的 PASV 227）
+            if pending.skipCodes.contains(code) {
+                AppLog.warn("ftp", "忽略与当前命令无关的响应 \(code): \(AppLog.short(line))")
+                return
+            }
             pending.expectedCode = code
             pending.lines.append(line)
             if isFinal(line, code: code) { finish(pending) }
@@ -384,10 +397,15 @@ actor FTPClient {
         pending.continuation.resume(throwing: error)
     }
 
-    private func readResponse(timeout: TimeInterval = 30) async throws -> FTPResponse {
-        // 优先消费数据连接传输期间提前到达并最终响应
-        if !bufferedResponses.isEmpty {
-            return bufferedResponses.removeFirst()
+    private func readResponse(timeout: TimeInterval = 30, skipping skipCodes: Set<Int> = [227, 229]) async throws -> FTPResponse {
+        // 优先消费数据连接传输期间提前到达并被暂存的最终响应
+        while !bufferedResponses.isEmpty {
+            let response = bufferedResponses.removeFirst()
+            if skipCodes.contains(response.code) {
+                AppLog.warn("ftp", "忽略过期缓冲响应 \(response.code): \(AppLog.short(response.text))")
+                continue
+            }
+            return response
         }
         if pendingResponse != nil {
             AppLog.warn("ftp", "控制通道忙，无法登记新的响应等待")
@@ -395,6 +413,7 @@ actor FTPClient {
         }
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<FTPResponse, Error>) in
             let pending = PendingResponse(continuation: continuation)
+            pending.skipCodes = skipCodes
             pending.timeoutTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
                 // Task.sleep 被取消时会立刻抛出 CancellationError，被 try? 吞掉后仍会往下执行；
@@ -408,9 +427,14 @@ actor FTPClient {
 
     // 关键修复：在同一个同步执行段里先登记 pending，再发送命令。
     // 旧代码用 Task + Task.yield() 依赖调度顺序，响应可能早于 pending 登记而丢失。
-    private func sendCommand(_ command: String) async throws -> FTPResponse {
+    private func sendCommand(_ command: String, skipping skipCodes: Set<Int>? = nil) async throws -> FTPResponse {
         guard let control else { throw FTPError.notConnected }
-        let shown = command.uppercased().hasPrefix("PASS ") ? "PASS ***" : command
+        let upper = command.uppercased()
+        // 只有 PASV/EPSV 能合法收到 227/229；其余命令一律跳过这类游离响应，
+        // 防止重复或迟到的 PASV 回复被当成当前命令的结果。
+        let effectiveSkip: Set<Int> = skipCodes
+            ?? ((upper.hasPrefix("PASV") || upper.hasPrefix("EPSV")) ? [] : [227, 229])
+        let shown = upper.hasPrefix("PASS ") ? "PASS ***" : command
         AppLog.debug("ftp", ">>> \(AppLog.short(shown))")
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<FTPResponse, Error>) in
             guard self.pendingResponse == nil else {
@@ -419,6 +443,7 @@ actor FTPClient {
                 return
             }
             let pending = PendingResponse(continuation: continuation)
+            pending.skipCodes = effectiveSkip
             pending.timeoutTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
                 guard !Task.isCancelled else { return }
@@ -511,6 +536,11 @@ actor FTPClient {
 
     private func sendDataCommand(_ command: String, transfer: (NWConnection) async throws -> Void) async throws {
         cancelled = false
+        // 丢弃上一次操作遗留的过期缓冲响应，避免错配到本次传输
+        if !bufferedResponses.isEmpty {
+            AppLog.warn("ftp", "清理过期缓冲响应: \(bufferedResponses.map { "\($0.code)" }.joined(separator: ","))")
+            bufferedResponses.removeAll()
+        }
         let dataConnection = try await openPassive()
         currentDataConnection = dataConnection
         defer {
@@ -518,7 +548,7 @@ actor FTPClient {
             if currentDataConnection === dataConnection { currentDataConnection = nil }
         }
 
-        let preliminary = try await sendCommand(command)
+        let preliminary = try await sendCommand(command, skipping: [227, 229])
         guard (100..<200).contains(preliminary.code) else {
             AppLog.error("ftp", "\(command) 预备响应异常: \(preliminary.code) \(AppLog.short(preliminary.text))")
             throw FTPError.unexpected(preliminary)
@@ -536,7 +566,7 @@ actor FTPClient {
         try await finishDataWrite(on: dataConnection)
         AppLog.debug("ftp", "数据通道已发送 FIN (\(command))")
 
-        let final = try await readResponse()
+        let final = try await readResponse(skipping: [227, 229])
         guard final.code == 226 || final.code == 250 else {
             AppLog.error("ftp", "\(command) 最终响应异常: \(final.code) \(AppLog.short(final.text))")
             throw FTPError.unexpected(final)
