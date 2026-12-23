@@ -409,6 +409,7 @@ final class FTPViewModel: ObservableObject {
 
     func delete(_ item: FTPItem) async {
         guard isConnected else { return }
+        AppLog.info("vm", "删除 \(item.isDirectory ? "文件夹" : "文件") \(item.path)")
         do {
             try await client.delete(item)
             statusMessage = "已删除 \(item.name)"

@@ -2,25 +2,25 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>CFBundleName</key>
-	<string>PhoneFiles</string>
 	<key>CFBundleDisplayName</key>
+	<string>PhoneFiles</string>
+	<key>CFBundleExecutable</key>
 	<string>PhoneFiles</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.workbuddy.phonefiles</string>
-	<key>CFBundleExecutable</key>
+	<key>CFBundleName</key>
 	<string>PhoneFiles</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.2</string>
+	<string>0.2.3</string>
 	<key>CFBundleVersion</key>
-	<string>13</string>
+	<string>14</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
-	<key>NSLocalNetworkUsageDescription</key>
-	<string>PhoneFiles 需要通过局域网连接手机上的 FTP 服务来管理文件。</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>PhoneFiles 需要通过局域网连接手机上的 FTP 服务来管理文件。</string>
 </dict>
 </plist>

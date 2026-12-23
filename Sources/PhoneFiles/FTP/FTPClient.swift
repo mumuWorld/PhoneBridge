@@ -174,9 +174,47 @@ actor FTPClient {
 
     func delete(_ item: FTPItem) async throws {
         try ensureConnected()
-        let command = item.isDirectory ? "RMD \(item.path)" : "DELE \(item.path)"
-        let response = try await sendCommand(command)
+        if item.isDirectory {
+            try await removeDirectoryTree(item.path)
+        } else {
+            try await removeFile(item.path)
+        }
+    }
+
+    private func removeFile(_ path: String) async throws {
+        let response = try await sendCommand("DELE \(path)")
         guard (200..<300).contains(response.code) else { throw FTPError.unexpected(response) }
+    }
+
+    /// 手机 FTP 服务的 RMD 通常只能删空目录：先递归清空内容，再删目录自身。
+    /// 递归过程中每个子调用结束后都会回到其父目录（即当前层），确保能继续删除同级并最终 RMD。
+    private func removeDirectoryTree(_ path: String) async throws {
+        guard path != "/" else { throw FTPError.invalidAddress }
+        let normalized = path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
+        let parent = parentDirectory(of: normalized)
+
+        try await changeDirectory(normalized)
+        let children = try await list()
+        for child in children where child.name != "." && child.name != ".." {
+            if child.isDirectory {
+                try await removeDirectoryTree(child.path)
+            } else {
+                try await removeFile(child.path)
+            }
+        }
+
+        // 必须先离开待删目录，才能 RMD 它
+        if parent != normalized {
+            try await changeDirectory(parent)
+        }
+        let rmd = try await sendCommand("RMD \(normalized)")
+        guard (200..<300).contains(rmd.code) else { throw FTPError.unexpected(rmd) }
+    }
+
+    private func parentDirectory(of path: String) -> String {
+        guard let index = path.lastIndex(of: "/") else { return currentDirectoryPath }
+        if index == path.startIndex { return "/" }
+        return String(path[..<index])
     }
 
     func download(remotePath: String, localURL: URL, progress: @Sendable (Int64, Int64?) -> Void) async throws {

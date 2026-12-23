@@ -307,6 +307,16 @@ private struct FileListView: View {
     }
 }
 
+// NSTableView 没有 tableView(_:menuFor:event:) 这个 delegate 方法（那是 NSOutlineView 的），
+// 右键菜单必须重写 NSView 的 menu(for:)；用子类转发给 Coordinator 构造菜单。
+private final class ContextMenuTableView: NSTableView {
+    var menuProvider: ((NSEvent) -> NSMenu?)?
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        menuProvider?(event) ?? super.menu(for: event)
+    }
+}
+
 // 用 AppKit NSTableView 实现文件列表：macOS 上 SwiftUI List + selection 会吞掉双击事件，
 // 而 NSTableView 的 doubleAction 是系统级双击，稳定可靠。
 private struct FileTable: NSViewRepresentable {
@@ -329,7 +339,7 @@ private struct FileTable: NSViewRepresentable {
         scrollView.autohidesScrollers = true
         scrollView.drawsBackground = false
 
-        let tableView = NSTableView()
+        let tableView = ContextMenuTableView()
         tableView.style = .inset
         tableView.rowHeight = 26
         tableView.usesAlternatingRowBackgroundColors = true
@@ -337,6 +347,9 @@ private struct FileTable: NSViewRepresentable {
         tableView.target = context.coordinator
         tableView.doubleAction = #selector(Coordinator.doubleClicked(_:))
         context.coordinator.tableView = tableView
+        tableView.menuProvider = { [weak coordinator = context.coordinator] event in
+            coordinator?.menu(for: event) ?? nil
+        }
 
         let nameCol = NSTableColumn(identifier: .init("name"))
         nameCol.title = "名称"
@@ -511,7 +524,8 @@ private struct FileTable: NSViewRepresentable {
             }
         }
 
-        func tableView(_ tableView: NSTableView, menuFor event: NSEvent) -> NSMenu? {
+        func menu(for event: NSEvent) -> NSMenu? {
+            guard let tableView else { return nil }
             let point = tableView.convert(event.locationInWindow, from: nil)
             let row = tableView.row(at: point)
             guard row >= 0, row < parent.items.count else { return nil }
@@ -562,7 +576,27 @@ private struct FileTable: NSViewRepresentable {
         }
 
         @objc private func deleteAction(_ sender: Any?) {
-            if let item = item(from: sender) { parent.onDelete(item) }
+            guard let item = item(from: sender) else { return }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            if item.isDirectory {
+                alert.messageText = "确定删除文件夹「\(item.name)」吗？"
+                alert.informativeText = "文件夹内的全部内容（含子文件夹）都会被删除，且无法撤销。"
+            } else {
+                alert.messageText = "确定删除「\(item.name)」吗？"
+                alert.informativeText = "删除后无法撤销。"
+            }
+            let confirm = alert.addButton(withTitle: "删除")
+            confirm.hasDestructiveAction = true
+            alert.addButton(withTitle: "取消")
+            if let window = tableView?.window {
+                alert.beginSheetModal(for: window) { [weak self] response in
+                    guard response == .alertFirstButtonReturn, let self else { return }
+                    self.parent.onDelete(item)
+                }
+            } else if alert.runModal() == .alertFirstButtonReturn {
+                parent.onDelete(item)
+            }
         }
     }
 }

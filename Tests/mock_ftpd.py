@@ -20,6 +20,9 @@ FILES = {
         ("type=dir;modify=20261214120000;", "100CANON"),
         ("type=file;size=4096;modify=20261212100000;", "IMG_0001.jpg"),
     ],
+    "/DCIM/100CANON": [
+        ("type=file;size=2048;modify=20261212100000;", "IMG_0002.jpg"),
+    ],
 }
 
 
@@ -159,12 +162,59 @@ class Session(threading.Thread):
             self.data_conn = None
             print(f"  <- STOR received {total} bytes", flush=True)
             self.send("226 Transfer complete")
+        elif cmd == "DELE":
+            parent, name = split_path(self.cwd, arg)
+            entries = FILES.get(parent, [])
+            remaining = [e for e in entries if e[1] != name]
+            if len(remaining) == len(entries) or any(e[1] == name and "dir" in e[0] for e in entries):
+                self.send("550 No such file")
+            else:
+                FILES[parent] = remaining
+                self.send("250 File deleted")
+        elif cmd == "RMD":
+            target = resolve_path(self.cwd, arg)
+            if target not in FILES:
+                self.send("550 No such directory")
+            elif any(e[1] not in (".", "..") for e in FILES[target]):
+                self.send("550 Directory not empty")
+            else:
+                del FILES[target]
+                parent, name = split_path(self.cwd, arg)
+                FILES[parent] = [e for e in FILES.get(parent, []) if e[1] != name]
+                self.send("250 Directory removed")
+        elif cmd == "MKD":
+            target = resolve_path(self.cwd, arg)
+            parent, name = split_path(self.cwd, arg)
+            if target in FILES:
+                self.send("550 Already exists")
+            else:
+                FILES[target] = []
+                FILES.setdefault(parent, []).append(("type=dir;modify=20261214120000;", name))
+                self.send(f'257 "{target}" created')
         elif cmd == "QUIT":
             self.send("221 Goodbye")
             return False
         else:
             self.send(f"200 OK ({cmd})")
         return True
+
+
+def resolve_path(cwd, arg):
+    if arg.startswith("/"):
+        target = arg
+    else:
+        target = cwd.rstrip("/") + "/" + arg
+    if len(target) > 1 and target.endswith("/"):
+        target = target.rstrip("/")
+    return target
+
+
+def split_path(cwd, arg):
+    target = resolve_path(cwd, arg)
+    if "/" not in target:
+        return "/", target
+    parent, name = target.rsplit("/", 1)
+    return (parent or "/"), name
 
 
 def extract_size(facts):
