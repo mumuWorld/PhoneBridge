@@ -172,12 +172,27 @@ actor FTPClient {
         guard (200..<300).contains(second.code) else { throw FTPError.unexpected(second) }
     }
 
-    func delete(_ item: FTPItem) async throws {
+    /// 删除文件或文件夹。`onProgress` 每删除一项（文件/目录）回调一次，参数为累计已处理数量。
+    func delete(_ item: FTPItem, onProgress: (@Sendable (Int) -> Void)? = nil) async throws {
         try ensureConnected()
+        let counter = DeleteCounter()
         if item.isDirectory {
-            try await removeDirectoryTree(item.path)
+            try await removeDirectory(item.path, counter: counter, onProgress: onProgress)
         } else {
             try await removeFile(item.path)
+            onProgress?(counter.increment())
+        }
+    }
+
+    /// 删除是递归/多发命令的，进度计数需要跨回调共享
+    private final class DeleteCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = 0
+        func increment() -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            value += 1
+            return value
         }
     }
 
@@ -186,29 +201,56 @@ actor FTPClient {
         guard (200..<300).contains(response.code) else { throw FTPError.unexpected(response) }
     }
 
-    /// 手机 FTP 服务的 RMD 通常只能删空目录：先递归清空内容，再删目录自身。
+    /// 删除文件夹：
+    /// 1. 先直接尝试 RMD —— 部分手机 FTP（如 SwiFTP）的 RMD 本身递归，一条命令即可删掉整棵目录树，
+    ///    比逐层遍历快几个数量级（node_modules 这类大目录差距是秒级 vs 数分钟）；
+    /// 2. 普通服务器 RMD 删空目录成功、非空目录返回 550，则回退为逐层递归清空再删自身。
     /// 递归过程中每个子调用结束后都会回到其父目录（即当前层），确保能继续删除同级并最终 RMD。
-    private func removeDirectoryTree(_ path: String) async throws {
+    private func removeDirectory(_ path: String, counter: DeleteCounter, onProgress: (@Sendable (Int) -> Void)?) async throws {
         guard path != "/" else { throw FTPError.invalidAddress }
         let normalized = path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
-        let parent = parentDirectory(of: normalized)
 
-        try await changeDirectory(normalized)
+        // 快路径：直接 RMD（成功 = 服务器已递归删除，或本来就是空目录）
+        let quick = try await sendCommand("RMD \(normalized)")
+        if (200..<300).contains(quick.code) {
+            AppLog.debug("ftp", "RMD 直接成功 \(normalized)（\(quick.code)）")
+            onProgress?(counter.increment())
+            return
+        }
+
+        // 慢路径：严格服务器只能删空目录 → 递归清空内容后再删自身
+        AppLog.debug("ftp", "直接 RMD 被拒 \(normalized)（\(quick.code) \(AppLog.short(quick.text))），改为递归删除")
+        let parent = parentDirectory(of: normalized)
+        try await changeDirectoryQuick(normalized)
         let children = try await list()
-        for child in children where child.name != "." && child.name != ".." {
+        let filtered = children.filter { $0.name != "." && $0.name != ".." }
+        if filtered.isEmpty {
+            // 目录为空但 RMD 仍失败（权限等），把原始失败原因抛给调用方
+            throw FTPError.unexpected(quick)
+        }
+        for child in filtered {
             if child.isDirectory {
-                try await removeDirectoryTree(child.path)
+                try await removeDirectory(child.path, counter: counter, onProgress: onProgress)
             } else {
                 try await removeFile(child.path)
+                onProgress?(counter.increment())
             }
         }
 
         // 必须先离开待删目录，才能 RMD 它
         if parent != normalized {
-            try await changeDirectory(parent)
+            try await changeDirectoryQuick(parent)
         }
         let rmd = try await sendCommand("RMD \(normalized)")
         guard (200..<300).contains(rmd.code) else { throw FTPError.unexpected(rmd) }
+        onProgress?(counter.increment())
+    }
+
+    /// 目录切换的轻量版：已知目标绝对路径时省掉一次 PWD 往返（递归删除时能省下约 1/3 的命令数）
+    private func changeDirectoryQuick(_ path: String) async throws {
+        let response = try await sendCommand("CWD \(path)")
+        guard (200..<300).contains(response.code) else { throw FTPError.unexpected(response) }
+        currentDirectoryPath = path
     }
 
     private func parentDirectory(of path: String) -> String {

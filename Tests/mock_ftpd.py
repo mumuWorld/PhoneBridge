@@ -8,6 +8,8 @@ import sys
 
 HOST = "127.0.0.1"
 PORT = 2121
+# 加 --recursive-rmd 启动可模拟 SwiFTP：RMD 直接递归删除非空目录
+RECURSIVE_RMD = "--recursive-rmd" in sys.argv
 
 FILES = {
     "/": [
@@ -175,6 +177,13 @@ class Session(threading.Thread):
             target = resolve_path(self.cwd, arg)
             if target not in FILES:
                 self.send("550 No such directory")
+            elif RECURSIVE_RMD:
+                prefix = target + "/"
+                for key in [k for k in FILES if k == target or k.startswith(prefix)]:
+                    del FILES[key]
+                parent, name = split_path(self.cwd, arg)
+                FILES[parent] = [e for e in FILES.get(parent, []) if e[1] != name]
+                self.send("250 Removed directory")
             elif any(e[1] not in (".", "..") for e in FILES[target]):
                 self.send("550 Directory not empty")
             else:

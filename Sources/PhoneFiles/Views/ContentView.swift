@@ -273,15 +273,16 @@ private struct FileListView: View {
     var body: some View {
         FileTable(
             items: viewModel.items,
-            selection: $viewModel.selectedItemID,
+            selection: $viewModel.selectedItemIDs,
             onOpen: { item in Task { await viewModel.enter(item) } },
             onDownload: { item in Task { await viewModel.download(item) } },
+            onDownloadItems: { items in Task { await viewModel.download(items) } },
             onRename: { item in
                 renameTarget = item
                 renameText = item.name
                 isRenaming = true
             },
-            onDelete: { item in Task { await viewModel.delete(item) } },
+            onDelete: { items in Task { await viewModel.delete(items) } },
             onDropFiles: { urls in Task { await viewModel.uploadFiles(urls) } },
             onDragOut: { item, url, completion in
                 viewModel.downloadForDrag(item, to: url, completion: completion)
@@ -321,11 +322,12 @@ private final class ContextMenuTableView: NSTableView {
 // 而 NSTableView 的 doubleAction 是系统级双击，稳定可靠。
 private struct FileTable: NSViewRepresentable {
     let items: [FTPItem]
-    @Binding var selection: FTPItem.ID?
+    @Binding var selection: Set<FTPItem.ID>
     let onOpen: (FTPItem) -> Void
     let onDownload: (FTPItem) -> Void
+    let onDownloadItems: ([FTPItem]) -> Void
     let onRename: (FTPItem) -> Void
-    let onDelete: (FTPItem) -> Void
+    let onDelete: ([FTPItem]) -> Void
     let onDropFiles: ([URL]) -> Void
     let onDragOut: (FTPItem, URL, @escaping (Error?) -> Void) -> Void
 
@@ -346,6 +348,7 @@ private struct FileTable: NSViewRepresentable {
         tableView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         tableView.target = context.coordinator
         tableView.doubleAction = #selector(Coordinator.doubleClicked(_:))
+        tableView.allowsMultipleSelection = true   // 支持 ⌘/Shift 多选
         context.coordinator.tableView = tableView
         tableView.menuProvider = { [weak coordinator = context.coordinator] event in
             coordinator?.menu(for: event) ?? nil
@@ -381,17 +384,18 @@ private struct FileTable: NSViewRepresentable {
         guard let tableView = scrollView.documentView as? NSTableView else { return }
         context.coordinator.parent = self
         tableView.reloadData()
-        if let selectedID = selection,
-           let row = items.firstIndex(where: { $0.id == selectedID }) {
-            if tableView.selectedRow != row {
-                tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-            }
+        let desired = IndexSet(items.indices.filter { selection.contains(items[$0].id) })
+        if tableView.selectedRowIndexes != desired {
+            context.coordinator.isSyncingSelection = true
+            tableView.selectRowIndexes(desired, byExtendingSelection: false)
+            context.coordinator.isSyncingSelection = false
         }
     }
 
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSFilePromiseProviderDelegate {
         var parent: FileTable
         weak var tableView: NSTableView?
+        var isSyncingSelection = false
 
         init(_ parent: FileTable) { self.parent = parent }
 
@@ -507,10 +511,14 @@ private struct FileTable: NSViewRepresentable {
             return cell
         }
 
-        func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
-            guard row < parent.items.count else { return false }
-            parent.selection = parent.items[row].id
-            return true
+        func tableViewSelectionDidChange(_ notification: Notification) {
+            guard !isSyncingSelection, let tableView = tableView else { return }
+            let ids = Set(tableView.selectedRowIndexes.compactMap { row in
+                row < parent.items.count ? parent.items[row].id : nil
+            })
+            if parent.selection != ids {
+                parent.selection = ids
+            }
         }
 
         @objc func doubleClicked(_ tableView: NSTableView) {
@@ -529,33 +537,54 @@ private struct FileTable: NSViewRepresentable {
             let point = tableView.convert(event.locationInWindow, from: nil)
             let row = tableView.row(at: point)
             guard row >= 0, row < parent.items.count else { return nil }
-            if tableView.selectedRow != row {
-                tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-                parent.selection = parent.items[row].id
-            }
-            let item = parent.items[row]
-            let menu = NSMenu()
 
-            if item.isDirectory {
-                let open = NSMenuItem(title: "打开", action: #selector(openAction(_:)), keyEquivalent: "")
-                open.target = self
-                open.representedObject = item
-                menu.addItem(open)
+            // 右键已选中的行 → 作用于全部选中项；右键未选中的行 → 只选中并作用于该行
+            let selectedRows = tableView.selectedRowIndexes
+            var targets: [FTPItem]
+            if selectedRows.contains(row) {
+                targets = selectedRows.compactMap { $0 < parent.items.count ? parent.items[$0] : nil }
             } else {
-                let download = NSMenuItem(title: "下载", action: #selector(downloadAction(_:)), keyEquivalent: "")
-                download.target = self
-                download.representedObject = item
-                menu.addItem(download)
+                tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                targets = [parent.items[row]]
             }
-            let rename = NSMenuItem(title: "重命名 / 移动", action: #selector(renameAction(_:)), keyEquivalent: "")
-            rename.target = self
-            rename.representedObject = item
-            menu.addItem(rename)
-            menu.addItem(NSMenuItem.separator())
-            let delete = NSMenuItem(title: "删除", action: #selector(deleteAction(_:)), keyEquivalent: "")
-            delete.target = self
-            delete.representedObject = item
-            menu.addItem(delete)
+            guard !targets.isEmpty else { return nil }
+
+            let menu = NSMenu()
+            if targets.count == 1 {
+                let item = targets[0]
+                if item.isDirectory {
+                    let open = NSMenuItem(title: "打开", action: #selector(openAction(_:)), keyEquivalent: "")
+                    open.target = self
+                    open.representedObject = item
+                    menu.addItem(open)
+                } else {
+                    let download = NSMenuItem(title: "下载", action: #selector(downloadAction(_:)), keyEquivalent: "")
+                    download.target = self
+                    download.representedObject = item
+                    menu.addItem(download)
+                }
+                let rename = NSMenuItem(title: "重命名 / 移动", action: #selector(renameAction(_:)), keyEquivalent: "")
+                rename.target = self
+                rename.representedObject = item
+                menu.addItem(rename)
+                menu.addItem(NSMenuItem.separator())
+                let delete = NSMenuItem(title: "删除", action: #selector(deleteAction(_:)), keyEquivalent: "")
+                delete.target = self
+                delete.representedObject = item
+                menu.addItem(delete)
+            } else {
+                let files = targets.filter { !$0.isDirectory }
+                if !files.isEmpty {
+                    let download = NSMenuItem(title: "下载所选项（\(files.count) 项）", action: #selector(downloadItemsAction(_:)), keyEquivalent: "")
+                    download.target = self
+                    download.representedObject = files
+                    menu.addItem(download)
+                }
+                let delete = NSMenuItem(title: "删除所选项（\(targets.count) 项）", action: #selector(deleteItemsAction(_:)), keyEquivalent: "")
+                delete.target = self
+                delete.representedObject = targets
+                menu.addItem(delete)
+            }
             return menu
         }
 
@@ -575,16 +604,41 @@ private struct FileTable: NSViewRepresentable {
             if let item = item(from: sender) { parent.onRename(item) }
         }
 
+        @objc private func downloadItemsAction(_ sender: Any?) {
+            if let items = (sender as? NSMenuItem)?.representedObject as? [FTPItem] {
+                parent.onDownloadItems(items)
+            }
+        }
+
         @objc private func deleteAction(_ sender: Any?) {
             guard let item = item(from: sender) else { return }
+            confirmDelete([item])
+        }
+
+        @objc private func deleteItemsAction(_ sender: Any?) {
+            guard let items = (sender as? NSMenuItem)?.representedObject as? [FTPItem] else { return }
+            confirmDelete(items)
+        }
+
+        private func confirmDelete(_ items: [FTPItem]) {
+            guard !items.isEmpty else { return }
             let alert = NSAlert()
             alert.alertStyle = .warning
-            if item.isDirectory {
-                alert.messageText = "确定删除文件夹「\(item.name)」吗？"
-                alert.informativeText = "文件夹内的全部内容（含子文件夹）都会被删除，且无法撤销。"
+            if items.count == 1 {
+                let item = items[0]
+                if item.isDirectory {
+                    alert.messageText = "确定删除文件夹「\(item.name)」吗？"
+                    alert.informativeText = "文件夹内的全部内容（含子文件夹）都会被删除，且无法撤销。"
+                } else {
+                    alert.messageText = "确定删除「\(item.name)」吗？"
+                    alert.informativeText = "删除后无法撤销。"
+                }
             } else {
-                alert.messageText = "确定删除「\(item.name)」吗？"
-                alert.informativeText = "删除后无法撤销。"
+                let dirCount = items.filter { $0.isDirectory }.count
+                alert.messageText = "确定删除选中的 \(items.count) 个项目吗？"
+                alert.informativeText = dirCount > 0
+                    ? "其中 \(dirCount) 个文件夹的全部内容也会被删除，且无法撤销。"
+                    : "删除后无法撤销。"
             }
             let confirm = alert.addButton(withTitle: "删除")
             confirm.hasDestructiveAction = true
@@ -592,10 +646,10 @@ private struct FileTable: NSViewRepresentable {
             if let window = tableView?.window {
                 alert.beginSheetModal(for: window) { [weak self] response in
                     guard response == .alertFirstButtonReturn, let self else { return }
-                    self.parent.onDelete(item)
+                    self.parent.onDelete(items)
                 }
             } else if alert.runModal() == .alertFirstButtonReturn {
-                parent.onDelete(item)
+                parent.onDelete(items)
             }
         }
     }

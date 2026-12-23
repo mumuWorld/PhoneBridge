@@ -23,7 +23,7 @@ final class FTPViewModel: ObservableObject {
     @Published var sidebarSelection: SidebarSelection = .connections
     @Published var connectedBookmarkID: UUID?   // 当前连接对应的书签，用于判断"点击已连接标签=刷新"
     @Published var connectedHistoryID: UUID?    // 当前连接对应的历史记录
-    @Published var selectedItemID: FTPItem.ID?
+    @Published var selectedItemIDs: Set<FTPItem.ID> = []
     @Published var bookmarks: [SavedConnection] = []
     @Published var connectionHistory: [SavedConnection] = []
     @Published var transfers: [Transfer] = []
@@ -36,8 +36,8 @@ final class FTPViewModel: ObservableObject {
     private let downloadFolderKey = "PhoneFiles.DownloadFolder"
     private let maxHistoryCount = 12
 
-    var selectedItem: FTPItem? {
-        items.first { $0.id == selectedItemID }
+    var selectedItems: [FTPItem] {
+        items.filter { selectedItemIDs.contains($0.id) }
     }
 
     var canGoBack: Bool { !history.isEmpty }
@@ -229,7 +229,7 @@ final class FTPViewModel: ObservableObject {
         currentPath = "/"
         hostLabel = "未连接"
         statusMessage = "已断开连接"
-        selectedItemID = nil
+        selectedItemIDs.removeAll()
         history.removeAll()
     }
 
@@ -287,7 +287,7 @@ final class FTPViewModel: ObservableObject {
         do {
             try await client.changeDirectory(item.path)
             currentPath = await client.currentPath()
-            selectedItemID = nil
+            selectedItemIDs.removeAll()
             await performRefresh()
         } catch {
             AppLog.error("vm", "进入目录失败 \(item.path): \(error.localizedDescription)")
@@ -305,7 +305,7 @@ final class FTPViewModel: ObservableObject {
         do {
             try await client.goUp()
             currentPath = await client.currentPath()
-            selectedItemID = nil
+            selectedItemIDs.removeAll()
             await performRefresh()
         } catch {
             AppLog.error("vm", "返回上一级失败: \(error.localizedDescription)")
@@ -322,7 +322,7 @@ final class FTPViewModel: ObservableObject {
         do {
             try await client.changeDirectory(previous)
             currentPath = await client.currentPath()
-            selectedItemID = nil
+            selectedItemIDs.removeAll()
             await performRefresh()
         } catch {
             AppLog.error("vm", "后退到 \(previous) 失败: \(error.localizedDescription)")
@@ -491,21 +491,62 @@ final class FTPViewModel: ObservableObject {
         }
     }
 
-    func delete(_ item: FTPItem) async {
-        await serialized { await performDelete(item) }
+    func delete(_ items: [FTPItem]) async {
+        await serialized { await performDelete(items) }
     }
 
-    private func performDelete(_ item: FTPItem) async {
-        guard isConnected else { return }
-        AppLog.info("vm", "删除 \(item.isDirectory ? "文件夹" : "文件") \(item.path)")
-        do {
-            try await client.delete(item)
-            statusMessage = "已删除 \(item.name)"
-            selectedItemID = nil
-            await performRefresh()
-        } catch {
-            AppLog.error("vm", "删除失败 \(item.path): \(error.localizedDescription)")
-            errorMessage = error.localizedDescription
+    private func performDelete(_ items: [FTPItem]) async {
+        guard isConnected, !items.isEmpty else { return }
+        AppLog.info("vm", "删除 \(items.count) 项: \(items.map(\.name).joined(separator: ", "))")
+        let total = items.count
+        var succeeded = 0
+        var failed: [(item: FTPItem, error: Error)] = []
+
+        for (index, item) in items.enumerated() {
+            if total > 1 {
+                statusMessage = "正在删除（\(index + 1)/\(total)）：\(item.name)"
+            } else {
+                statusMessage = "正在删除 \(item.name)…"
+            }
+            do {
+                let handler: @Sendable (Int) -> Void = { [weak self] count in
+                    guard item.isDirectory else { return }
+                    Task { @MainActor [weak self] in
+                        guard let self, count % 5 == 0 else { return }
+                        self.statusMessage = "正在删除文件夹 \(item.name)…（已处理 \(count) 项）"
+                    }
+                }
+                try await client.delete(item, onProgress: handler)
+                succeeded += 1
+            } catch {
+                AppLog.error("vm", "删除失败 \(item.path): \(error.localizedDescription)")
+                failed.append((item, error))
+            }
+        }
+
+        selectedItemIDs.subtract(items.map(\.id))
+        var finalMessage: String
+        if failed.isEmpty {
+            finalMessage = total == 1 ? "已删除 \(items[0].name)" : "已删除 \(total) 项"
+        } else if succeeded == 0, total == 1 {
+            finalMessage = "删除失败"
+            errorMessage = failed[0].error.localizedDescription
+        } else {
+            finalMessage = "已删除 \(succeeded) 项，\(failed.count) 项失败"
+            let detail = failed.map { "\($0.item.name)（\($0.error.localizedDescription)）" }.joined(separator: "\n")
+            errorMessage = "以下 \(failed.count) 项删除失败：\n\(detail)"
+        }
+        await performRefresh()
+        // performRefresh 会把状态栏改成「N 个项目」，删除结果要放在其后写入才不会被覆盖
+        statusMessage = finalMessage
+    }
+
+    /// 批量下载所选文件（跳过文件夹）
+    func download(_ items: [FTPItem]) async {
+        await serialized {
+            for item in items where !item.isDirectory {
+                await performDownload(item)
+            }
         }
     }
 
