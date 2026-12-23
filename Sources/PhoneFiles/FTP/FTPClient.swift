@@ -50,6 +50,7 @@ actor FTPClient {
     func isConnected() async -> Bool { isConnectedFlag }
 
     func connect(host: String, port: Int, username: String, password: String) async throws {
+        AppLog.info("ftp", "开始连接 \(host):\(port)（用户 \(username)）")
         disconnectSync()
 
         self.host = host
@@ -71,17 +72,30 @@ actor FTPClient {
         // 关键修复：先等 TCP ready，再启动读循环，最后才登记 greeting 的等待者。
         // 旧代码先启动读循环，220 greeting 到达时还没有 pendingResponse，直接被丢弃，
         // 之后 readResponse 永远等不到响应，直到服务器空闲超时断开 -> "FTP 连接已断开"。
-        try await waitReady(connection)
+        do {
+            try await waitReady(connection)
+        } catch {
+            AppLog.error("ftp", "TCP 连接 \(host):\(port) 失败: \(error)")
+            throw error
+        }
+        AppLog.info("ftp", "TCP 已连接 \(host):\(port)")
         startControlReceiveLoop(on: connection)
 
         let greeting = try await readResponse()
-        guard (200..<300).contains(greeting.code) else { throw FTPError.unexpected(greeting) }
+        guard (200..<300).contains(greeting.code) else {
+            AppLog.error("ftp", "服务器拒绝连接: \(greeting.code) \(AppLog.short(greeting.text))")
+            throw FTPError.unexpected(greeting)
+        }
 
         let userResponse = try await sendCommand("USER \(username)")
         if userResponse.code == 331 {
             let passResponse = try await sendCommand("PASS \(password)")
-            guard (200..<300).contains(passResponse.code) else { throw FTPError.loginFailed(passResponse.text) }
+            guard (200..<300).contains(passResponse.code) else {
+                AppLog.error("ftp", "登录失败（密码被拒）: \(AppLog.short(passResponse.text))")
+                throw FTPError.loginFailed(passResponse.text)
+            }
         } else if !(200..<300).contains(userResponse.code) {
+            AppLog.error("ftp", "登录失败（用户名被拒）: \(AppLog.short(userResponse.text))")
             throw FTPError.loginFailed(userResponse.text)
         }
 
@@ -89,9 +103,11 @@ actor FTPClient {
         await detectFeatures()
         currentDirectoryPath = await pwd()
         isConnectedFlag = true
+        AppLog.info("ftp", "登录成功，当前目录 \(currentDirectoryPath)，特性 \(features.sorted().joined(separator: ","))")
     }
 
     func disconnect() {
+        AppLog.info("ftp", "断开连接 \(host):\(port)")
         disconnectSync()
     }
 
@@ -106,15 +122,22 @@ actor FTPClient {
         if features.contains("MLSD") {
             do {
                 let lines = try await fetchLines("MLSD")
-                return lines.compactMap { parseLine($0, useMLSD: true, base: currentDirectoryPath) }
+                let result = lines.compactMap { parseLine($0, useMLSD: true, base: currentDirectoryPath) }
+                AppLog.debug("ftp", "MLSD \(currentDirectoryPath): \(lines.count) 行，解析出 \(result.count) 项")
+                return result
             } catch {
+                AppLog.warn("ftp", "MLSD 失败，回退 LIST: \(error.localizedDescription)")
                 let lines = try await fetchLines("LIST")
-                return lines.compactMap { parseLine($0, useMLSD: false, base: currentDirectoryPath) }
+                let result = lines.compactMap { parseLine($0, useMLSD: false, base: currentDirectoryPath) }
+                AppLog.debug("ftp", "LIST \(currentDirectoryPath): \(lines.count) 行，解析出 \(result.count) 项")
+                return result
             }
         }
 
         let lines = try await fetchLines("LIST")
-        return lines.compactMap { parseLine($0, useMLSD: false, base: currentDirectoryPath) }
+        let result = lines.compactMap { parseLine($0, useMLSD: false, base: currentDirectoryPath) }
+        AppLog.debug("ftp", "LIST \(currentDirectoryPath): \(lines.count) 行，解析出 \(result.count) 项")
+        return result
     }
 
     func changeDirectory(_ path: String) async throws {
@@ -170,6 +193,8 @@ actor FTPClient {
         let handle = try FileHandle(forWritingTo: localURL)
         defer { try? handle.close() }
 
+        AppLog.info("transfer", "下载开始 \(remotePath) -> \(localURL.path)，大小 \(total.map { "\($0)" } ?? "未知")")
+
         var received: Int64 = 0
         try await sendDataCommand("RETR \(remotePath)") { dataConnection in
             while true {
@@ -184,6 +209,7 @@ actor FTPClient {
             }
         }
         progress(received, total)
+        AppLog.info("transfer", "下载完成 \(remotePath)，共 \(received) 字节")
     }
 
     func upload(localURL: URL, remotePath: String, progress: @Sendable (Int64, Int64?) -> Void) async throws {
@@ -194,6 +220,8 @@ actor FTPClient {
         let total = attributes[.size] as? Int64
         let handle = try FileHandle(forReadingFrom: localURL)
         defer { try? handle.close() }
+
+        AppLog.info("transfer", "上传开始 \(localURL.path) -> \(remotePath)，大小 \(total.map { "\($0)" } ?? "未知")")
 
         var sent: Int64 = 0
         try await sendDataCommand("STOR \(remotePath)") { dataConnection in
@@ -206,9 +234,11 @@ actor FTPClient {
             }
         }
         progress(sent, total)
+        AppLog.info("transfer", "上传完成 \(remotePath)，共 \(sent) 字节")
     }
 
     func cancelTransfer() {
+        AppLog.info("transfer", "取消当前传输")
         cancelled = true
         currentDataConnection?.cancel()
     }
@@ -268,11 +298,13 @@ actor FTPClient {
             processLines()
         }
         if let error {
+            AppLog.error("ftp", "控制连接出错: \(error.localizedDescription)")
             failPending(error)
             isConnectedFlag = false
             return
         }
         if isComplete {
+            AppLog.warn("ftp", "控制连接被对端关闭")
             failPending(FTPError.disconnected)
             isConnectedFlag = false
             return
@@ -301,6 +333,7 @@ actor FTPClient {
     }
 
     private func handleLine(_ line: String) {
+        AppLog.debug("ftp", "<<< \(AppLog.short(line))")
         guard let pending = pendingResponse else {
             // 无等待者：把提前到达的单行最终响应暂存，供后续 readResponse 消费。
             guard let code = Int(line.prefix(3)), isFinal(line, code: code) else { return }
@@ -341,13 +374,14 @@ actor FTPClient {
 
     private func failPending(_ error: Error, pending: PendingResponse) {
         guard pendingResponse === pending else { return }
+        if case FTPError.timeout = error {
+            AppLog.error("ftp", "等待服务器响应超时（30 秒）")
+        } else {
+            AppLog.error("ftp", "命令失败: \(error.localizedDescription)")
+        }
         pending.timeoutTask?.cancel()
         pendingResponse = nil
         pending.continuation.resume(throwing: error)
-    }
-
-    private func timeoutPending() {
-        failPending(FTPError.timeout)
     }
 
     private func readResponse(timeout: TimeInterval = 30) async throws -> FTPResponse {
@@ -355,12 +389,18 @@ actor FTPClient {
         if !bufferedResponses.isEmpty {
             return bufferedResponses.removeFirst()
         }
-        if pendingResponse != nil { throw FTPError.busy }
+        if pendingResponse != nil {
+            AppLog.warn("ftp", "控制通道忙，无法登记新的响应等待")
+            throw FTPError.busy
+        }
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<FTPResponse, Error>) in
             let pending = PendingResponse(continuation: continuation)
             pending.timeoutTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                await self?.timeoutPending()
+                // Task.sleep 被取消时会立刻抛出 CancellationError，被 try? 吞掉后仍会往下执行；
+                // 必须显式检查取消，否则正常完成的命令也会在 30 秒后误触发超时。
+                guard !Task.isCancelled else { return }
+                await self?.failPending(FTPError.timeout, pending: pending)
             }
             self.pendingResponse = pending
         }
@@ -370,14 +410,18 @@ actor FTPClient {
     // 旧代码用 Task + Task.yield() 依赖调度顺序，响应可能早于 pending 登记而丢失。
     private func sendCommand(_ command: String) async throws -> FTPResponse {
         guard let control else { throw FTPError.notConnected }
+        let shown = command.uppercased().hasPrefix("PASS ") ? "PASS ***" : command
+        AppLog.debug("ftp", ">>> \(AppLog.short(shown))")
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<FTPResponse, Error>) in
             guard self.pendingResponse == nil else {
+                AppLog.warn("ftp", "控制通道忙，拒绝发送: \(AppLog.short(shown))")
                 continuation.resume(throwing: FTPError.busy)
                 return
             }
             let pending = PendingResponse(continuation: continuation)
             pending.timeoutTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
+                guard !Task.isCancelled else { return }
                 await self?.failPending(FTPError.timeout, pending: pending)
             }
             self.pendingResponse = pending
@@ -429,6 +473,9 @@ actor FTPClient {
             }
             let candidate = "\(parts[0]).\(parts[1]).\(parts[2]).\(parts[3])"
             // 部分手机 FTP 服务在 PASV 里回 0.0.0.0 / 127.0.0.1，客户端应改用控制连接的主机
+            if candidate == "0.0.0.0" || candidate == "127.0.0.1" {
+                AppLog.debug("ftp", "PASV 返回 \(candidate)，改用控制主机 \(host)")
+            }
             dataHost = (candidate == "0.0.0.0" || candidate == "127.0.0.1") ? host : candidate
             dataPort = p1 * 256 + p2
         } else if response.code == 229 {
@@ -446,12 +493,19 @@ actor FTPClient {
             throw FTPError.unexpected(response)
         }
 
+        AppLog.debug("ftp", "被动模式数据连接 \(dataHost):\(dataPort)")
+
         let connection = NWConnection(
             host: NWEndpoint.Host(dataHost),
             port: NWEndpoint.Port(integerLiteral: UInt16(dataPort)),
             using: .tcp
         )
-        try await waitReady(connection)
+        do {
+            try await waitReady(connection)
+        } catch {
+            AppLog.error("ftp", "数据连接 \(dataHost):\(dataPort) 建立失败: \(error)")
+            throw error
+        }
         return connection
     }
 
@@ -465,16 +519,29 @@ actor FTPClient {
         }
 
         let preliminary = try await sendCommand(command)
-        guard (100..<200).contains(preliminary.code) else { throw FTPError.unexpected(preliminary) }
+        guard (100..<200).contains(preliminary.code) else {
+            AppLog.error("ftp", "\(command) 预备响应异常: \(preliminary.code) \(AppLog.short(preliminary.text))")
+            throw FTPError.unexpected(preliminary)
+        }
 
-        try await transfer(dataConnection)
+        do {
+            try await transfer(dataConnection)
+        } catch {
+            AppLog.error("ftp", "\(command) 数据传输中断: \(error.localizedDescription)")
+            throw error
+        }
 
         // 上传(STOR/APPE)必须主动关闭数据连接写端(FIN)，否则服务器一直等数据结束、不发 226，
         // 客户端卡在等最终响应 → 进度停在 99%。下载方向服务器自己关连接，这里发 FIN 也无副作用。
         try await finishDataWrite(on: dataConnection)
+        AppLog.debug("ftp", "数据通道已发送 FIN (\(command))")
 
         let final = try await readResponse()
-        guard final.code == 226 || final.code == 250 else { throw FTPError.unexpected(final) }
+        guard final.code == 226 || final.code == 250 else {
+            AppLog.error("ftp", "\(command) 最终响应异常: \(final.code) \(AppLog.short(final.text))")
+            throw FTPError.unexpected(final)
+        }
+        AppLog.debug("ftp", "\(command) 完成（最终响应 \(final.code)）")
     }
 
     private func finishDataWrite(on connection: NWConnection) async throws {

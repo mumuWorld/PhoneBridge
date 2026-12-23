@@ -19,6 +19,7 @@ Mac 端安卓手机文件管理工具：基于局域网 FTP，支持浏览、上
 - 传输进度显示与取消
 - MLSD 目录列表，失败时自动回退到 LIST
 - 连接书签、连接历史、下载目录持久化
+- 运行日志：系统统一日志 + 本地日志文件，便于排查问题（见下方「日志与排障」）
 
 ## 运行
 
@@ -46,6 +47,21 @@ xattr -dr com.apple.quarantine PhoneFiles.app
 - 侧边栏书签：保存常用连接，点击即连
 - 侧边栏「最近连接」：每次成功连接自动记录（按地址去重、最新在前），点击即连，点已连接的项则刷新；可单条移除或清空
 - 重命名即可实现同目录内移动；跨目录移动请先下载再上传
+
+## 日志与排障
+
+App 运行时会同时输出两路日志：
+
+- **日志文件**：`~/Library/Logs/PhoneBridge/phonebridge.log`（超过 5MB 自动轮转为 `phonebridge.old.log`）。格式为 `时间 [级别] [分类] 内容`，分类有 `app` / `vm` / `ftp` / `transfer`。遇到问题复现一次后，把这个文件发出来即可定位。
+- **系统统一日志**：在「控制台 / Console.app」按子系统 `com.workbuddy.phonefiles` 过滤，或终端执行：
+
+  ```bash
+  log stream --predicate 'subsystem == "com.workbuddy.phonefiles"' --level debug
+  ```
+
+记录内容：启动版本与系统信息、连接/登录过程、每条控制通道命令与响应（`>>>` 发送 / `<<<` 接收，`PASS` 命令已打码为 `***`，不落密码明文）、PASV 返回与数据通道地址、传输开始/完成/中断、FIN 收尾、超时与断开原因、各文件操作成败。
+
+默认输出全部级别（DEBUG）。可通过环境变量调高门槛，例如 `PHONEBRIDGE_LOG_LEVEL=INFO`（可选 `DEBUG`/`INFO`/`WARN`/`ERROR`；对双击启动的 App 可用 `launchctl setenv PHONEBRIDGE_LOG_LEVEL INFO`）。
 
 ## 重新构建
 

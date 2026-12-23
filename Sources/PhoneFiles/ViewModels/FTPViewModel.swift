@@ -57,15 +57,19 @@ final class FTPViewModel: ObservableObject {
         } else {
             downloadFolder = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
         }
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
+        AppLog.info("app", "PhoneBridge \(version) 启动，macOS \(ProcessInfo.processInfo.operatingSystemVersionString)，日志文件 \(AppLog.logFileURL.path)")
     }
 
     // MARK: - Connection
 
     func connect(address: String, username: String, password: String, port: Int, save: Bool, bookmarkName: String?) async {
         guard let parsed = parseAddress(address, fallbackPort: port) else {
+            AppLog.error("vm", "连接地址无效: \(address)")
             errorMessage = FTPError.invalidAddress.localizedDescription
             return
         }
+        AppLog.info("vm", "请求连接 \(parsed.host):\(parsed.port)（用户 \(username)）")
 
         isBusy = true
         defer { isBusy = false }
@@ -78,6 +82,7 @@ final class FTPViewModel: ObservableObject {
             currentPath = await client.currentPath()
             history.removeAll()
             statusMessage = "已连接到 \(parsed.host):\(parsed.port)"
+            AppLog.info("vm", "连接成功 \(parsed.host):\(parsed.port)")
             connectedHistoryID = recordConnection(
                 name: "\(parsed.host):\(parsed.port)",
                 address: address,
@@ -102,6 +107,7 @@ final class FTPViewModel: ObservableObject {
             }
             await refresh()
         } catch {
+            AppLog.error("vm", "连接失败 \(parsed.host):\(parsed.port): \(error.localizedDescription)")
             errorMessage = error.localizedDescription
             statusMessage = "连接失败"
         }
@@ -162,6 +168,7 @@ final class FTPViewModel: ObservableObject {
     }
 
     func disconnect() async {
+        AppLog.info("vm", "断开连接")
         await client.disconnect()
         isConnected = false
         connectedBookmarkID = nil
@@ -203,7 +210,9 @@ final class FTPViewModel: ObservableObject {
             items = try await client.list().filter { $0.name != "." && $0.name != ".." }
             currentPath = await client.currentPath()
             statusMessage = "\(items.count) 个项目"
+            AppLog.debug("vm", "刷新目录 \(currentPath): \(items.count) 项")
         } catch {
+            AppLog.error("vm", "刷新目录失败: \(error.localizedDescription)")
             errorMessage = error.localizedDescription
         }
     }
@@ -214,12 +223,14 @@ final class FTPViewModel: ObservableObject {
             return
         }
         history.append(currentPath)
+        AppLog.info("vm", "进入目录 \(item.path)")
         do {
             try await client.changeDirectory(item.path)
             currentPath = await client.currentPath()
             selectedItemID = nil
             await refresh()
         } catch {
+            AppLog.error("vm", "进入目录失败 \(item.path): \(error.localizedDescription)")
             errorMessage = error.localizedDescription
         }
     }
@@ -233,6 +244,7 @@ final class FTPViewModel: ObservableObject {
             selectedItemID = nil
             await refresh()
         } catch {
+            AppLog.error("vm", "返回上一级失败: \(error.localizedDescription)")
             errorMessage = error.localizedDescription
         }
     }
@@ -245,6 +257,7 @@ final class FTPViewModel: ObservableObject {
             selectedItemID = nil
             await refresh()
         } catch {
+            AppLog.error("vm", "后退到 \(previous) 失败: \(error.localizedDescription)")
             errorMessage = error.localizedDescription
         }
     }
@@ -257,6 +270,7 @@ final class FTPViewModel: ObservableObject {
         let transfer = Transfer(id: UUID(), name: item.name, direction: "下载", received: 0, total: nil, state: .running)
         transfers.append(transfer)
         statusMessage = "正在下载 \(item.name)"
+        AppLog.info("vm", "开始下载 \(item.path) -> \(destination.path)")
 
         let handler: @Sendable (Int64, Int64?) -> Void = { [weak self] received, total in
             Task { @MainActor in self?.updateTransfer(id: transfer.id, received: received, total: total) }
@@ -267,6 +281,11 @@ final class FTPViewModel: ObservableObject {
             finishTransfer(id: transfer.id, state: .done)
             statusMessage = "已下载到 \(destination.path)"
         } catch {
+            if isCancelled(error) {
+                AppLog.info("vm", "下载已取消 \(item.name)")
+            } else {
+                AppLog.error("vm", "下载失败 \(item.path): \(error.localizedDescription)")
+            }
             updateTransfer(id: transfer.id, received: 0, total: nil, state: error is FTPError && isCancelled(error) ? .cancelled : .failed)
             errorMessage = error.localizedDescription
         }
@@ -275,6 +294,7 @@ final class FTPViewModel: ObservableObject {
     /// 下载到指定本地路径，供「拖出到访达」使用；不占用传输进度条。
     func download(_ item: FTPItem, to destination: URL) async throws {
         guard isConnected, !item.isDirectory else { throw FTPError.notConnected }
+        AppLog.info("vm", "拖出下载 \(item.path) -> \(destination.path)")
         try await client.download(remotePath: item.path, localURL: destination, progress: { _, _ in })
     }
 
@@ -287,8 +307,10 @@ final class FTPViewModel: ObservableObject {
             await previous?.value
             do {
                 try await self.download(item, to: destination)
+                AppLog.info("vm", "拖出下载完成 \(item.name) -> \(destination.path)")
                 completion(nil)
             } catch {
+                AppLog.error("vm", "拖出下载失败 \(item.name) -> \(destination.path): \(error.localizedDescription)")
                 completion(error)
             }
         }
@@ -297,6 +319,7 @@ final class FTPViewModel: ObservableObject {
 
     func uploadFiles(_ urls: [URL]) async {
         guard isConnected else { return }
+        AppLog.info("vm", "拖入上传 \(urls.count) 项到 \(currentPath)")
 
         // 展开拖入项：文件夹递归收集为「待建目录 + 待传文件」
         var files: [(url: URL, remote: String)] = []
@@ -313,9 +336,17 @@ final class FTPViewModel: ObservableObject {
             }
         }
 
+        AppLog.debug("vm", "上传展开：待建目录 \(directories.count) 个，待传文件 \(files.count) 个")
+
         // 先建目录（浅层优先），再传文件
         directories.sort { $0.count < $1.count }
-        for dir in directories { _ = try? await client.makeDirectory(dir) }
+        for dir in directories {
+            do {
+                try await client.makeDirectory(dir)
+            } catch {
+                AppLog.warn("vm", "预建目录失败 \(dir): \(error.localizedDescription)")
+            }
+        }
 
         for file in files {
             let url = file.url
@@ -335,6 +366,7 @@ final class FTPViewModel: ObservableObject {
                 finishTransfer(id: transfer.id, state: .done)
                 statusMessage = "已上传 \(url.lastPathComponent)"
             } catch {
+                AppLog.error("vm", "上传失败 \(url.path) -> \(file.remote): \(error.localizedDescription)")
                 updateTransfer(id: transfer.id, received: 0, total: nil, state: .failed)
                 errorMessage = error.localizedDescription
             }
@@ -370,6 +402,7 @@ final class FTPViewModel: ObservableObject {
             statusMessage = "已重命名为 \(newName)"
             await refresh()
         } catch {
+            AppLog.error("vm", "重命名失败 \(item.path) -> \(newName): \(error.localizedDescription)")
             errorMessage = error.localizedDescription
         }
     }
@@ -382,6 +415,7 @@ final class FTPViewModel: ObservableObject {
             selectedItemID = nil
             await refresh()
         } catch {
+            AppLog.error("vm", "删除失败 \(item.path): \(error.localizedDescription)")
             errorMessage = error.localizedDescription
         }
     }
@@ -393,12 +427,14 @@ final class FTPViewModel: ObservableObject {
             statusMessage = "已新建文件夹 \(name)"
             await refresh()
         } catch {
+            AppLog.error("vm", "新建文件夹失败 \(name): \(error.localizedDescription)")
             errorMessage = error.localizedDescription
         }
     }
 
     func cancelTransfer(id: UUID) {
         guard let transfer = transfers.first(where: { $0.id == id }), transfer.state == .running else { return }
+        AppLog.info("vm", "取消传输 \(transfer.name)")
         awaitTransferCancel()
         updateTransfer(id: id, received: transfer.received, total: transfer.total, state: .cancelled)
     }
