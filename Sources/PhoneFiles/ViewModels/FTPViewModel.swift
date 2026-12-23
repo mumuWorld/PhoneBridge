@@ -61,9 +61,46 @@ final class FTPViewModel: ObservableObject {
         AppLog.info("app", "PhoneBridge \(version) 启动，macOS \(ProcessInfo.processInfo.operatingSystemVersionString)，日志文件 \(AppLog.logFileURL.path)")
     }
 
+    // MARK: - 操作串行化
+    // FTP 只有一条控制通道，同一时刻只能有一个命令在途；多个操作并发会报「FTP 通道正在处理上一个命令」。
+    // 所有对外入口统一排队（FIFO），内部实现用 perform* 方法、不再重复加锁。
+    private var isOperationRunning = false
+    private var operationWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private func acquireOperation() async {
+        if !isOperationRunning {
+            isOperationRunning = true
+            return
+        }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            operationWaiters.append(continuation)
+        }
+    }
+
+    private func releaseOperation() {
+        if operationWaiters.isEmpty {
+            isOperationRunning = false
+        } else {
+            let next = operationWaiters.removeFirst()
+            next.resume()
+        }
+    }
+
+    private func serialized<T>(_ body: () async throws -> T) async rethrows -> T {
+        await acquireOperation()
+        defer { releaseOperation() }
+        return try await body()
+    }
+
     // MARK: - Connection
 
     func connect(address: String, username: String, password: String, port: Int, save: Bool, bookmarkName: String?) async {
+        await serialized {
+            await performConnect(address: address, username: username, password: password, port: port, save: save, bookmarkName: bookmarkName)
+        }
+    }
+
+    private func performConnect(address: String, username: String, password: String, port: Int, save: Bool, bookmarkName: String?) async {
         guard let parsed = parseAddress(address, fallbackPort: port) else {
             AppLog.error("vm", "连接地址无效: \(address)")
             errorMessage = FTPError.invalidAddress.localizedDescription
@@ -105,7 +142,7 @@ final class FTPViewModel: ObservableObject {
                     persistBookmarks()
                 }
             }
-            await refresh()
+            await performRefresh()
         } catch {
             AppLog.error("vm", "连接失败 \(parsed.host):\(parsed.port): \(error.localizedDescription)")
             errorMessage = error.localizedDescription
@@ -114,8 +151,12 @@ final class FTPViewModel: ObservableObject {
     }
 
     func connectBookmark(_ id: UUID) async {
+        await serialized { await performConnectBookmark(id) }
+    }
+
+    private func performConnectBookmark(_ id: UUID) async {
         guard let bookmark = bookmarks.first(where: { $0.id == id }) else { return }
-        await connect(
+        await performConnect(
             address: bookmark.address,
             username: bookmark.username,
             password: bookmark.password,
@@ -127,8 +168,12 @@ final class FTPViewModel: ObservableObject {
     }
 
     func connectHistory(_ id: UUID) async {
+        await serialized { await performConnectHistory(id) }
+    }
+
+    private func performConnectHistory(_ id: UUID) async {
         guard let entry = connectionHistory.first(where: { $0.id == id }) else { return }
-        await connect(
+        await performConnect(
             address: entry.address,
             username: entry.username,
             password: entry.password,
@@ -142,32 +187,39 @@ final class FTPViewModel: ObservableObject {
     }
 
     /// 点击侧边栏标签：已连接的标签再次点击=刷新当前目录；未连接=建立连接。
+    /// 整个判断+执行放进同一个串行块，连点两次时第二次会等第一次完成后再判断（走刷新），不会并发重连。
     func activateSidebar(_ selection: SidebarSelection) async {
-        switch selection {
-        case .connections:
-            if isConnected {
-                await refresh()
-            } else {
-                showConnectionSheet = true
-            }
-        case .bookmark(let id):
-            if isConnected && connectedBookmarkID == id {
-                await refresh()
-            } else {
-                sidebarSelection = .bookmark(id)
-                await connectBookmark(id)
-            }
-        case .history(let id):
-            if isConnected && connectedHistoryID == id {
-                await refresh()
-            } else {
-                sidebarSelection = .history(id)
-                await connectHistory(id)
+        await serialized {
+            switch selection {
+            case .connections:
+                if isConnected {
+                    await performRefresh()
+                } else {
+                    showConnectionSheet = true
+                }
+            case .bookmark(let id):
+                if isConnected && connectedBookmarkID == id {
+                    await performRefresh()
+                } else {
+                    sidebarSelection = .bookmark(id)
+                    await performConnectBookmark(id)
+                }
+            case .history(let id):
+                if isConnected && connectedHistoryID == id {
+                    await performRefresh()
+                } else {
+                    sidebarSelection = .history(id)
+                    await performConnectHistory(id)
+                }
             }
         }
     }
 
     func disconnect() async {
+        await serialized { await performDisconnect() }
+    }
+
+    private func performDisconnect() async {
         AppLog.info("vm", "断开连接")
         await client.disconnect()
         isConnected = false
@@ -203,6 +255,10 @@ final class FTPViewModel: ObservableObject {
     // MARK: - Navigation
 
     func refresh() async {
+        await serialized { await performRefresh() }
+    }
+
+    private func performRefresh() async {
         guard isConnected else { return }
         isBusy = true
         defer { isBusy = false }
@@ -218,8 +274,12 @@ final class FTPViewModel: ObservableObject {
     }
 
     func enter(_ item: FTPItem) async {
+        await serialized { await performEnter(item) }
+    }
+
+    private func performEnter(_ item: FTPItem) async {
         guard item.isDirectory else {
-            await download(item)
+            await performDownload(item)
             return
         }
         history.append(currentPath)
@@ -228,7 +288,7 @@ final class FTPViewModel: ObservableObject {
             try await client.changeDirectory(item.path)
             currentPath = await client.currentPath()
             selectedItemID = nil
-            await refresh()
+            await performRefresh()
         } catch {
             AppLog.error("vm", "进入目录失败 \(item.path): \(error.localizedDescription)")
             errorMessage = error.localizedDescription
@@ -236,13 +296,17 @@ final class FTPViewModel: ObservableObject {
     }
 
     func goUp() async {
+        await serialized { await performGoUp() }
+    }
+
+    private func performGoUp() async {
         guard isConnected else { return }
         history.append(currentPath)
         do {
             try await client.goUp()
             currentPath = await client.currentPath()
             selectedItemID = nil
-            await refresh()
+            await performRefresh()
         } catch {
             AppLog.error("vm", "返回上一级失败: \(error.localizedDescription)")
             errorMessage = error.localizedDescription
@@ -250,12 +314,16 @@ final class FTPViewModel: ObservableObject {
     }
 
     func goBack() async {
+        await serialized { await performGoBack() }
+    }
+
+    private func performGoBack() async {
         guard let previous = history.popLast() else { return }
         do {
             try await client.changeDirectory(previous)
             currentPath = await client.currentPath()
             selectedItemID = nil
-            await refresh()
+            await performRefresh()
         } catch {
             AppLog.error("vm", "后退到 \(previous) 失败: \(error.localizedDescription)")
             errorMessage = error.localizedDescription
@@ -265,6 +333,10 @@ final class FTPViewModel: ObservableObject {
     // MARK: - File operations
 
     func download(_ item: FTPItem) async {
+        await serialized { await performDownload(item) }
+    }
+
+    private func performDownload(_ item: FTPItem) async {
         guard isConnected, !item.isDirectory else { return }
         let destination = downloadFolder.appendingPathComponent(item.name)
         let transfer = Transfer(id: UUID(), name: item.name, direction: "下载", received: 0, total: nil, state: .running)
@@ -293,6 +365,10 @@ final class FTPViewModel: ObservableObject {
 
     /// 下载到指定本地路径，供「拖出到访达」使用；不占用传输进度条。
     func download(_ item: FTPItem, to destination: URL) async throws {
+        try await serialized { try await performDownloadTo(item, destination: destination) }
+    }
+
+    private func performDownloadTo(_ item: FTPItem, destination: URL) async throws {
         guard isConnected, !item.isDirectory else { throw FTPError.notConnected }
         AppLog.info("vm", "拖出下载 \(item.path) -> \(destination.path)")
         try await client.download(remotePath: item.path, localURL: destination, progress: { _, _ in })
@@ -318,6 +394,10 @@ final class FTPViewModel: ObservableObject {
     }
 
     func uploadFiles(_ urls: [URL]) async {
+        await serialized { await performUploadFiles(urls) }
+    }
+
+    private func performUploadFiles(_ urls: [URL]) async {
         guard isConnected else { return }
         AppLog.info("vm", "拖入上传 \(urls.count) 项到 \(currentPath)")
 
@@ -371,7 +451,7 @@ final class FTPViewModel: ObservableObject {
                 errorMessage = error.localizedDescription
             }
         }
-        await refresh()
+        await performRefresh()
     }
 
     private func collectUploadFiles(in directory: URL, remoteDir: String,
@@ -396,11 +476,15 @@ final class FTPViewModel: ObservableObject {
     }
 
     func rename(_ item: FTPItem, to newName: String) async {
+        await serialized { await performRename(item, to: newName) }
+    }
+
+    private func performRename(_ item: FTPItem, to newName: String) async {
         guard isConnected else { return }
         do {
             try await client.rename(from: item, to: newName)
             statusMessage = "已重命名为 \(newName)"
-            await refresh()
+            await performRefresh()
         } catch {
             AppLog.error("vm", "重命名失败 \(item.path) -> \(newName): \(error.localizedDescription)")
             errorMessage = error.localizedDescription
@@ -408,13 +492,17 @@ final class FTPViewModel: ObservableObject {
     }
 
     func delete(_ item: FTPItem) async {
+        await serialized { await performDelete(item) }
+    }
+
+    private func performDelete(_ item: FTPItem) async {
         guard isConnected else { return }
         AppLog.info("vm", "删除 \(item.isDirectory ? "文件夹" : "文件") \(item.path)")
         do {
             try await client.delete(item)
             statusMessage = "已删除 \(item.name)"
             selectedItemID = nil
-            await refresh()
+            await performRefresh()
         } catch {
             AppLog.error("vm", "删除失败 \(item.path): \(error.localizedDescription)")
             errorMessage = error.localizedDescription
@@ -422,11 +510,15 @@ final class FTPViewModel: ObservableObject {
     }
 
     func newFolder(named name: String) async {
+        await serialized { await performNewFolder(named: name) }
+    }
+
+    private func performNewFolder(named name: String) async {
         guard isConnected else { return }
         do {
             try await client.makeDirectory(name)
             statusMessage = "已新建文件夹 \(name)"
-            await refresh()
+            await performRefresh()
         } catch {
             AppLog.error("vm", "新建文件夹失败 \(name): \(error.localizedDescription)")
             errorMessage = error.localizedDescription
